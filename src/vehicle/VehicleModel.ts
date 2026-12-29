@@ -47,7 +47,7 @@ export function createVehicle(): VehicleVisual {
   body.position.y = BODY_PIVOT_Y;
   root.add(body);
 
-  const paint = new THREE.MeshStandardMaterial({ color: 0xd8ff4f, roughness: 0.3, metalness: 0.4 });
+  const paint = new THREE.MeshStandardMaterial({ color: 0xe8ebee, roughness: 0.25, metalness: 0.35 });
   const trim = new THREE.MeshStandardMaterial({ color: 0x0d141d, roughness: 0.6, metalness: 0.25 });
   const glass = new THREE.MeshStandardMaterial({ color: 0x0b1c2b, roughness: 0.12, metalness: 0.65 });
   const tire = new THREE.MeshStandardMaterial({ color: 0x080b10, roughness: 0.85 });

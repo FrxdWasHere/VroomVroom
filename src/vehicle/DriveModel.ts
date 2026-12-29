@@ -109,17 +109,17 @@ export function steerLimitForSpeed(
 }
 
 /**
- * Steering input from held keys: A/D only. Arrow keys deliberately do not
- * steer (they may still be bound to other controls by the caller), and
- * holding both A and D cancels out.
+ * Steering input from held keys: A/D and Left/Right arrows steer (the
+ * shipped controls); holding both directions cancels out. Steering only -
+ * this never rotates the camera (locked POV, A/D rule).
  */
 export function steerInputFromKeys(keys: Iterable<string>): number {
   let left = false;
   let right = false;
   for (const key of keys) {
     const normalized = key.toLowerCase();
-    if (normalized === 'a') left = true;
-    else if (normalized === 'd') right = true;
+    if (normalized === 'a' || normalized === 'arrowleft') left = true;
+    else if (normalized === 'd' || normalized === 'arrowright') right = true;
   }
   return (right ? 1 : 0) - (left ? 1 : 0);
 }
@@ -233,7 +233,10 @@ export function stepDrive(
   // power and braking too, capping off-road speed well below road speed.
   const aero = 0.0018 * state.speed * Math.abs(state.speed);
   const rolling = 0.12;
-  const offRoad = input.onRoad ? 0 : 3.2;
+  // Off-road penalty must stay below reverse drive (reverseAccel * grip),
+  // otherwise a car that drove in forwards can never reverse back out:
+  // the drag decay would cancel reverse acceleration exactly at zero.
+  const offRoad = input.onRoad ? 0 : braking && state.speed <= 0 ? Math.min(3.2, config.reverseAccel * grip * 0.55) : 3.2;
   const dragDecel = Math.abs(aero) + rolling + offRoad;
   // While braking toward a stop the brake already accounts for the stop;
   // drag must not push the car into reverse.
@@ -313,7 +316,7 @@ export function computeDrivetrain(
     };
   };
 
-  if (speed < -0.3) {
+  if (speed < -0.05) {
     return info('R', IDLE_RPM + (MAX_RPM - IDLE_RPM) * clamp(kmh / REVERSE_TOP_KMH, 0, 1));
   }
   if (kmh < 0.8 && pedal < 0.05) {
@@ -348,7 +351,7 @@ export function computeDrivetrain(
       gearIndex = prevIndex;
     } else if (
       gearIndex < prevIndex &&
-      kmh >= GEAR_TOP_KMH[prevIndex] * shiftFraction * 0.82
+      kmh >= GEAR_TOP_KMH[gearIndex] * shiftFraction * 0.82
     ) {
       // Downshift only well below the shift point.
       gearIndex = prevIndex;
@@ -370,12 +373,17 @@ export function computeDrivetrain(
  * or swings the camera), and fades with speed so it guides rather than rails.
  */
 export function laneAssistSteer(lateralErrorMeters: number, headingErrorRad: number, speedMs: number): number {
-  const speed = Math.abs(finiteOr(speedMs, 0));
-  if (speed < 1) return 0;
+  const signedSpeed = finiteOr(speedMs, 0);
+  // Forward only: pure-pursuit geometry is sign-unstable in reverse, so
+  // reversing is fully manual (assist returns exactly 0).
+  if (signedSpeed < 1) return 0;
+  const speed = signedSpeed;
   const lateral = finiteOr(lateralErrorMeters, 0);
   const headingErr = wrapAngle(finiteOr(headingErrorRad, 0));
   const lookahead = 6 + speed * 0.55; // meters, grows with speed
   const pursuit = Math.atan2(lateral, lookahead);
-  const gain = speed < 8 ? 2.4 : speed < 20 ? 1.9 : 1.5;
+  // Continuous gain (was stepped 2.4/1.9/1.5, a 21% target jump at each
+  // threshold): 2.4 at crawl easing to 1.5 at speed.
+  const gain = 1.5 + 0.9 * Math.exp(-speed / 9);
   return clamp((pursuit + headingErr * 0.55) * gain, -0.65, 0.65);
 }

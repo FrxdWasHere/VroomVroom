@@ -26,7 +26,7 @@ export interface MinimapData {
 }
 
 const DEFAULT_RANGE = 170;
-const ACCENT = '#d8ff4f';
+const ACCENT = '#ff2d78';
 const INK = 'rgba(6, 14, 24, 0.92)';
 
 /** Sanitize a caller-supplied range so scale can never be 0/negative/NaN. */
@@ -100,7 +100,11 @@ export class MinimapRenderer {
   render(data: MinimapData): void {
     const ctx = this.ctx;
     if (!ctx) return;
-    if (!Number.isFinite(data.position.lat) || !Number.isFinite(data.position.lng)) return;
+    if (!Number.isFinite(data.position.lat) || !Number.isFinite(data.position.lng)) {
+      // Clear rather than freezing the last good frame forever.
+      ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      return;
+    }
 
     const width = this.canvas.clientWidth;
     const height = this.canvas.clientHeight;
@@ -140,11 +144,13 @@ export class MinimapRenderer {
     ctx.fillStyle = 'rgba(6, 14, 24, 0.9)';
     ctx.fillRect(0, 0, width, height);
 
-    // Forward vision cone: a faint wedge showing where the car is pointed.
-    ctx.fillStyle = 'rgba(216, 255, 79, 0.055)';
+    // Forward vision cone: faint wedge where the car is pointed. Heading-up
+    // that is always up; north-up it rotates with the vehicle heading.
+    const coneAngle = -Math.PI / 2 + (data.northUp ? vehicleHeading : 0);
+    ctx.fillStyle = 'rgba(255, 45, 120, 0.055)';
     ctx.beginPath();
     ctx.moveTo(centerX, centerY);
-    ctx.arc(centerX, centerY, radius, -Math.PI / 2 - 0.42, -Math.PI / 2 + 0.42);
+    ctx.arc(centerX, centerY, radius, coneAngle - 0.42, coneAngle + 0.42);
     ctx.closePath();
     ctx.fill();
 
@@ -159,11 +165,12 @@ export class MinimapRenderer {
 
     // Nearby roads (bounding-box culled; see segmentNearView).
     const margin = range * 1.45;
-    ctx.strokeStyle = 'rgba(176, 196, 214, 0.42)';
-    ctx.lineWidth = Math.max(1.6, size * 0.011);
+    ctx.strokeStyle = 'rgba(200, 214, 228, 0.75)';
+    ctx.lineWidth = Math.max(2.2, size * 0.016);
     ctx.lineCap = 'round';
     ctx.beginPath();
     for (const road of data.roads) {
+      if (!Number.isFinite(road.a.lng + road.a.lat + road.b.lng + road.b.lat)) continue;
       const ax = toEast(road.a.lng);
       const ay = toNorth(road.a.lat);
       const bx = toEast(road.b.lng);
@@ -194,6 +201,9 @@ export class MinimapRenderer {
         for (let i = startIndex; i < route.length; i++) {
           const east = toEast(route[i][0]);
           const north = toNorth(route[i][1]);
+          // One bad vertex must not poison prevEast/prevNorth with NaN
+          // and blank the rest of the route.
+          if (!Number.isFinite(east) || !Number.isFinite(north)) { penDown = false; continue; }
           if (i > startIndex && !segmentNearView(prevEast, prevNorth, east, north, margin)) {
             penDown = false;
           } else {
@@ -250,7 +260,7 @@ export class MinimapRenderer {
         ctx.restore();
       } else {
         ctx.fillStyle = ACCENT;
-        ctx.strokeStyle = 'rgba(216, 255, 79, 0.35)';
+        ctx.strokeStyle = 'rgba(255, 45, 120, 0.35)';
         ctx.lineWidth = 4;
         ctx.beginPath();
         ctx.arc(marker.x, marker.y, Math.max(3.5, size * 0.022), 0, Math.PI * 2);
@@ -306,7 +316,7 @@ export class MinimapRenderer {
     const nx = centerX - sinH * badgeR;
     const ny = centerY - cosH * badgeR;
     ctx.fillStyle = INK;
-    ctx.strokeStyle = 'rgba(216, 255, 79, 0.45)';
+    ctx.strokeStyle = 'rgba(255, 45, 120, 0.45)';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.arc(nx, ny, 9, 0, Math.PI * 2);

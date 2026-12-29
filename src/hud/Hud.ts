@@ -20,7 +20,9 @@ const RPM_ARC_LENGTH = 2 * Math.PI * 84 * 0.75;
 const TACH_CENTER = 100;
 const TACH_RADIUS = 84;
 /** rpmFraction thresholds at which each of the five shift lights turns on. */
-const SHIFT_THRESHOLDS = [0.55, 0.7, 0.82, 0.92, 0.985];
+// Redline (6200 rpm) is rpmFraction 0.90, so thresholds must all land
+// below it or the top lights are unreachable and 3 jumps straight to 5.
+const SHIFT_THRESHOLDS = [0.55, 0.66, 0.76, 0.84, 0.9];
 
 const NAV_ICONS: Record<ManeuverDirection, string> = {
   left: '<svg viewBox="0 0 24 24"><path d="M18 20v-7a4 4 0 0 0-4-4H6"/><path d="m10 5-4 4 4 4"/></svg>',
@@ -122,6 +124,7 @@ export class Hud {
   private lastRpmArc = -1;
   private lastRedline = false;
   private lastShiftLights = -1;
+  private lastFlashing = false;
   private lastDirection: ManeuverDirection | null = null;
   private lastInstruction = '';
   private lastNavDistance = '';
@@ -176,8 +179,12 @@ export class Hud {
       [...this.shiftLightsEl.children].forEach((light, index) => {
         light.classList.toggle('on', index < lights);
       });
-      this.shiftLightsEl.classList.toggle('flashing', safeRedline);
       this.lastShiftLights = lights;
+    }
+    // Flashing follows redline independently of the light count.
+    if (this.shiftLightsEl && safeRedline !== this.lastFlashing) {
+      this.shiftLightsEl.classList.toggle('flashing', safeRedline);
+      this.lastFlashing = safeRedline;
     }
   }
 
@@ -206,6 +213,7 @@ export class Hud {
         : `in ${formatDistance(maneuver.distance)}`;
     if (distanceText !== this.lastNavDistance) {
       this.navDistance.textContent = distanceText;
+      this.navBanner.setAttribute('aria-label', `Next maneuver: ${instruction} ${distanceText}`);
       this.lastNavDistance = distanceText;
     }
     // Banner edge heats up as the maneuver closes in.

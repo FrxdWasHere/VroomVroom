@@ -1,5 +1,19 @@
 # Design Document: 3D Driving Simulator Enhancement
 
+> **Superseded in part (29 December 2026, Fred):** the drive POV is now
+> **locked** to the low chase framing (11 m behind, 3.6 m high, 14 m
+> look-ahead, near-horizon pitch). The cursor, scroll wheel, drag,
+> right-drag orbit/pitch, pinch and keyboard cannot change drive-mode
+> distance, height, pitch or bearing; only the car's position and heading
+> move the camera, and A/D steer only. Requirement 1 (wheel zoom) and
+> Requirement 3.1/3.5/3.6/3.7 (25 m / 8 m / 10 m look-ahead / obstacle
+> pitch) therefore no longer describe drive mode — wheel zoom applies to
+> the overhead 2D map only. The full racing HUD appears in **both** 2D and
+> 3D modes. Road coverage is best-effort from loaded tiles within the
+> adaptive render distance (180–500 m) and slot cap, not a guarantee of
+> every road within 500 m. Where this document conflicts with the above,
+> the amendment wins.
+
 ## Overview
 
 This design transforms the existing VroomVroom map-based driving game into an immersive 3D driving simulator. The enhancement introduces true 3D road geometry, a third-person chase camera, realistic environment proportions, and smooth zoom controls—creating an experience where users feel they are ON the road rather than looking AT a map.

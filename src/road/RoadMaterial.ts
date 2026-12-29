@@ -107,7 +107,7 @@ export function createAsphaltMaterial(): THREE.MeshStandardMaterial {
     bumpScale: 0.2,
     roughness: 0.92,
     metalness: 0.05,
-    side: THREE.DoubleSide,
+    side: THREE.FrontSide, // winding is verified outward/up
     vertexColors: true,
   });
 }
@@ -119,7 +119,7 @@ export function createMarkingMaterial(): THREE.MeshBasicMaterial {
   return new THREE.MeshBasicMaterial({
     color: 0xffffff,
     vertexColors: true,
-    side: THREE.DoubleSide,
+    side: THREE.FrontSide,
     transparent: true,
     opacity: 0.95,
     depthWrite: false,
