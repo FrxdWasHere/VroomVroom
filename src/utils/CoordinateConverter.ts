@@ -1,7 +1,10 @@
 /**
  * CoordinateConverter - Converts between geographic coordinates and local meters.
  *
- * Local space: x = east (meters), z = north (meters), y = up (meters).
+ * Local space: x = east (meters), z = south (meters), y = up (meters).
+ * (+z is south because Web Mercator y grows southward; main.ts's custom
+ * layer transform and vehicle heading math both rely on this convention,
+ * so do not flip the sign here in isolation.)
  * Uses the same Web Mercator projection as MapLibre GL so that Three.js
  * geometry aligns exactly with the vector tile road data.
  */
@@ -22,16 +25,36 @@ export const WORLD_SIZE_AT_ZOOM_0 = 512;
 /** Approximate meters per degree of latitude, used by the game physics helpers. */
 export const METERS_PER_DEGREE_LAT = 111_320;
 
+/** Web Mercator is undefined beyond this latitude; MapLibre clamps to it. */
+export const MAX_MERCATOR_LATITUDE = 85.05112878;
+
+export function clampLatitude(lat: number): number {
+  if (!Number.isFinite(lat)) return 0;
+  return Math.max(-MAX_MERCATOR_LATITUDE, Math.min(MAX_MERCATOR_LATITUDE, lat));
+}
+
+/** Normalize a longitude to [-180, 180). */
+export function normalizeLongitude(lng: number): number {
+  if (!Number.isFinite(lng)) return 0;
+  return ((((lng + 180) % 360) + 360) % 360) - 180;
+}
+
+/** Signed longitude difference b - a in degrees, wrapped across the antimeridian. */
+export function longitudeDelta(a: number, b: number): number {
+  return normalizeLongitude(b - a);
+}
+
 export function mercatorXFromLng(lng: number): number {
-  return (180 + lng) / 360;
+  return (180 + normalizeLongitude(lng)) / 360;
 }
 
 export function mercatorYFromLat(lat: number): number {
-  return (180 - (180 / Math.PI) * Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360))) / 360;
+  const clamped = clampLatitude(lat);
+  return (180 - (180 / Math.PI) * Math.log(Math.tan(Math.PI / 4 + (clamped * Math.PI) / 360))) / 360;
 }
 
 export function lngFromMercatorX(x: number): number {
-  return x * 360 - 180;
+  return normalizeLongitude(x * 360 - 180);
 }
 
 export function latFromMercatorY(y: number): number {
@@ -46,21 +69,23 @@ export function metersPerPixelAtZoom0(lat: number): number {
 
 /** Distance in meters between two geographic points (equirectangular approximation). */
 export function metersBetween(a: GeoPoint, b: GeoPoint): number {
-  const latScale = METERS_PER_DEGREE_LAT * Math.cos((a.lat * Math.PI) / 180);
-  return Math.hypot((b.lng - a.lng) * latScale, (b.lat - a.lat) * METERS_PER_DEGREE_LAT);
+  const latScale = METERS_PER_DEGREE_LAT * Math.cos((clampLatitude(a.lat) * Math.PI) / 180);
+  return Math.hypot(longitudeDelta(a.lng, b.lng) * latScale, (b.lat - a.lat) * METERS_PER_DEGREE_LAT);
 }
 
 /** Move a point by a distance in meters along a heading (0 = north, +PI/2 = east). */
 export function movePoint(point: GeoPoint, angle: number, meters: number): GeoPoint {
+  // Guard the longitude scale near the poles, where it would divide by ~0.
+  const cosLat = Math.max(1e-6, Math.cos((clampLatitude(point.lat) * Math.PI) / 180));
   return {
-    lng: point.lng + (Math.sin(angle) * meters) / (METERS_PER_DEGREE_LAT * Math.cos((point.lat * Math.PI) / 180)),
-    lat: point.lat + (Math.cos(angle) * meters) / METERS_PER_DEGREE_LAT,
+    lng: normalizeLongitude(point.lng + (Math.sin(angle) * meters) / (METERS_PER_DEGREE_LAT * cosLat)),
+    lat: clampLatitude(point.lat + (Math.cos(angle) * meters) / METERS_PER_DEGREE_LAT),
   };
 }
 
 /** Bearing from a to b in radians (0 = north, +PI/2 = east). */
 export function bearingTo(a: GeoPoint, b: GeoPoint): number {
-  return Math.atan2((b.lng - a.lng) * Math.cos((a.lat * Math.PI) / 180), b.lat - a.lat);
+  return Math.atan2(longitudeDelta(a.lng, b.lng) * Math.cos((a.lat * Math.PI) / 180), b.lat - a.lat);
 }
 
 /** Wrap an angle to the range (-PI, PI]. */
@@ -87,7 +112,7 @@ export class CoordinateConverter {
     this.originX = mercatorXFromLng(this.origin.lng);
     this.originY = mercatorYFromLat(this.origin.lat);
     // Mercator units per meter at the origin latitude.
-    const metersPerUnit = EARTH_CIRCUMFERENCE * Math.cos(this.origin.lat * DEG_TO_RAD);
+    const metersPerUnit = EARTH_CIRCUMFERENCE * Math.cos(clampLatitude(this.origin.lat) * DEG_TO_RAD);
     this.unitsPerMeter = 1 / metersPerUnit;
   }
 
@@ -100,16 +125,20 @@ export class CoordinateConverter {
     this.recompute();
   }
 
-  /** Convert lng/lat to local meters relative to the origin (x east, z north). */
+  /** Convert lng/lat to local meters relative to the origin (x east, z south). */
   toLocal(point: GeoPoint): LocalPoint {
     const metersPerUnit = 1 / this.unitsPerMeter;
+    // Wrap the x delta so points just across the antimeridian from the
+    // origin stay a few meters away instead of a world-width away.
+    let dx = mercatorXFromLng(point.lng) - this.originX;
+    dx -= Math.round(dx);
     return {
-      x: (mercatorXFromLng(point.lng) - this.originX) * metersPerUnit,
+      x: dx * metersPerUnit,
       z: (mercatorYFromLat(point.lat) - this.originY) * metersPerUnit,
     };
   }
 
-  /** Convert local meters (x east, z north) back to lng/lat. */
+  /** Convert local meters (x east, z south) back to lng/lat. */
   toLngLat(local: LocalPoint): GeoPoint {
     const x = this.originX + local.x * this.unitsPerMeter;
     const y = this.originY + local.z * this.unitsPerMeter;

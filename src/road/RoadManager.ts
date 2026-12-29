@@ -3,13 +3,26 @@
  * Three.js road geometry in sync with the vehicle position.
  *
  * Implements tasks 3.5 (pooling), 3.6 (intersections in the generator),
- * 3.7 (vector tile queries), 3.8 (frustum culling), 4.8 (dynamic updates),
- * 5.2 (per-frame update based on vehicle position) and 6.1 (LOD).
+ * 3.7 (vector tile queries), 3.8 (frustum culling), 4.1 (roads within
+ * 500m), 4.8 (dynamic updates), 5.2 (per-frame update based on vehicle
+ * position) and 6.1 (LOD).
+ *
+ * Geometry is built relative to a stable geometry origin and the whole
+ * road group is offset as the vehicle moves, so unchanged segments are
+ * reused from the pool instead of being regenerated on every refresh.
+ * The geometry origin only recenters (invalidating the cache) once the
+ * vehicle has moved RECENTER_DISTANCE from it, which also keeps local
+ * coordinates small for float32 precision (design: coordinate precision).
  */
 
 import * as THREE from 'three';
 import type maplibregl from 'maplibre-gl';
-import { CoordinateConverter, metersBetween, type GeoPoint } from '../utils/CoordinateConverter';
+import {
+  CoordinateConverter,
+  metersBetween,
+  type GeoPoint,
+  type LocalPoint,
+} from '../utils/CoordinateConverter';
 import { RoadGeometryGenerator, type RoadLod } from './RoadGeometryGenerator';
 import { createAsphaltMaterial, createMarkingMaterial } from './RoadMaterial';
 import {
@@ -27,11 +40,169 @@ import {
 export interface RoadPhysicsSegment {
   a: GeoPoint;
   b: GeoPoint;
+  /** Road surface width in meters, for right-lane alignment. */
+  width: number;
+  lanes: number;
+}
+
+/** Requirement 4.1: generate 3D roads for everything within 500m. */
+export const ROAD_RENDER_DISTANCE = 500;
+/** Design LOD bands (task 6.1): full < 50m, medium 50-200m, far beyond. */
+export const LOD_NEAR_DISTANCE = 50;
+export const LOD_MEDIUM_DISTANCE = 200;
+/** Hard cap on simultaneously pooled road meshes (nearest win). */
+export const MAX_ROAD_SLOTS = 150;
+
+const MAX_PHYSICS_DISTANCE = 1200;
+const RECENTER_DISTANCE = 200;
+const LOD_HYSTERESIS = 10;
+
+/**
+ * LOD for a distance, with hysteresis around the band edges so a road
+ * hovering near 50m/200m does not flip detail (and regenerate) on every
+ * refresh as the vehicle creeps.
+ */
+export function lodForDistance(distance: number, previous?: RoadLod): RoadLod {
+  if (previous === 'full' && distance < LOD_NEAR_DISTANCE + LOD_HYSTERESIS) return 'full';
+  if (
+    previous === 'medium' &&
+    distance >= LOD_NEAR_DISTANCE - LOD_HYSTERESIS &&
+    distance < LOD_MEDIUM_DISTANCE + LOD_HYSTERESIS
+  ) {
+    return 'medium';
+  }
+  if (previous === 'far' && distance >= LOD_MEDIUM_DISTANCE - LOD_HYSTERESIS) return 'far';
+  if (distance < LOD_NEAR_DISTANCE) return 'full';
+  if (distance < LOD_MEDIUM_DISTANCE) return 'medium';
+  return 'far';
+}
+
+/** Distance from a point to a segment (not just to its endpoints). */
+export function pointToSegmentDistance(
+  point: LocalPoint,
+  a: LocalPoint,
+  b: LocalPoint,
+): number {
+  const dx = b.x - a.x;
+  const dz = b.z - a.z;
+  const lengthSq = dx * dx + dz * dz;
+  const t =
+    lengthSq > 0
+      ? Math.max(0, Math.min(1, ((point.x - a.x) * dx + (point.z - a.z) * dz) / lengthSq))
+      : 0;
+  return Math.hypot(point.x - (a.x + t * dx), point.z - (a.z + t * dz));
+}
+
+function polylineDistanceToPoint(points: LocalPoint[], point: LocalPoint): number {
+  let min = Infinity;
+  for (let i = 0; i < points.length - 1; i++) {
+    const distance = pointToSegmentDistance(point, points[i], points[i + 1]);
+    if (distance < min) min = distance;
+  }
+  return min;
+}
+
+export interface ClippedRoadPiece {
+  points: LocalPoint[];
+  /** True when this end is the original line end (a real junction/dead
+   *  end the generator may extend for intersection overlap), false when
+   *  the clip created it at the render radius. */
+  extendStart: boolean;
+  extendEnd: boolean;
+}
+
+/**
+ * Clip a polyline to a circle, returning the inside pieces with
+ * interpolated boundary points. Without this, a line that merely passes
+ * within the render radius was generated end-to-end — potentially
+ * kilometers of geometry, most of it beyond 500m, which then overflowed
+ * the pooled buffers and got truncated mid-road.
+ */
+export function clipPolylineToCircle(
+  points: LocalPoint[],
+  center: LocalPoint,
+  radius: number,
+): ClippedRoadPiece[] {
+  const pieces: ClippedRoadPiece[] = [];
+  if (points.length < 2 || radius <= 0) return pieces;
+  let current: ClippedRoadPiece | null = null;
+  let previousSpanEndedInside = false;
+
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const fx = a.x - center.x;
+    const fz = a.z - center.z;
+    const qa = dx * dx + dz * dz;
+    let t0 = 0;
+    let t1 = 1;
+    if (qa < 1e-12) {
+      if (fx * fx + fz * fz > radius * radius) {
+        previousSpanEndedInside = false;
+        current = null;
+        continue;
+      }
+    } else {
+      const qb = 2 * (fx * dx + fz * dz);
+      const qc = fx * fx + fz * fz - radius * radius;
+      const discriminant = qb * qb - 4 * qa * qc;
+      if (discriminant < 0) {
+        previousSpanEndedInside = false;
+        current = null;
+        continue;
+      }
+      const sqrt = Math.sqrt(discriminant);
+      t0 = Math.max(0, (-qb - sqrt) / (2 * qa));
+      t1 = Math.min(1, (-qb + sqrt) / (2 * qa));
+      if (t1 < t0) {
+        previousSpanEndedInside = false;
+        current = null;
+        continue;
+      }
+    }
+
+    const start: LocalPoint = { x: a.x + dx * t0, z: a.z + dz * t0 };
+    const end: LocalPoint = { x: a.x + dx * t1, z: a.z + dz * t1 };
+    const isLastSpan = i === points.length - 2;
+
+    if (current && previousSpanEndedInside && t0 === 0) {
+      // Contiguous with the previous span: extend the same piece.
+      const last = current.points[current.points.length - 1];
+      if (Math.hypot(end.x - last.x, end.z - last.z) > 1e-9) current.points.push(end);
+      current.extendEnd = isLastSpan && t1 === 1;
+    } else {
+      current = {
+        points: [start, end],
+        extendStart: i === 0 && t0 === 0,
+        extendEnd: isLastSpan && t1 === 1,
+      };
+      pieces.push(current);
+    }
+    previousSpanEndedInside = t1 === 1;
+    if (!previousSpanEndedInside) current = null;
+  }
+
+  return pieces.filter((piece) => {
+    let length = 0;
+    for (let i = 1; i < piece.points.length; i++) {
+      length += Math.hypot(
+        piece.points[i].x - piece.points[i - 1].x,
+        piece.points[i].z - piece.points[i - 1].z,
+      );
+    }
+    return piece.points.length >= 2 && length > 0.2;
+  });
 }
 
 interface Candidate {
   data: RoadSegmentData;
   distance: number;
+  /** Cache identity: LOD + clipped geometry. Identical key => reuse slot. */
+  key: string;
+  geometryKey: string;
+  localPoints: LocalPoint[];
 }
 
 interface RoadSlot {
@@ -41,24 +212,26 @@ interface RoadSlot {
   radius: number;
   hasSurface: boolean;
   hasMarkings: boolean;
+  key: string;
 }
-
-const MAX_PHYSICS_DISTANCE = 1200;
-const LOD_NEAR_DISTANCE = 50;
-const LOD_MEDIUM_DISTANCE = 200;
-const MAX_SLOTS = 150;
 
 export class RoadManager {
   private readonly map: maplibregl.Map;
   private roadSource?: string;
   private readonly group = new THREE.Group();
+  /** Converter for the public render origin (last refresh position). */
   private readonly converter = new CoordinateConverter();
+  /** Converter for the stable origin geometry is built relative to. */
+  private readonly geometryConverter = new CoordinateConverter();
   private origin: GeoPoint = { lng: 0, lat: 0 };
+  private geometryOrigin: GeoPoint | null = null;
   private readonly generator = new RoadGeometryGenerator();
   private readonly surfaceMaterial = createAsphaltMaterial();
   private readonly markingMaterial = createMarkingMaterial();
-  private slots: RoadSlot[] = [];
-  private activeSlotCount = 0;
+  private activeSlots = new Map<string, RoadSlot>();
+  private readonly freeSlots: RoadSlot[] = [];
+  private readonly allSlots: RoadSlot[] = [];
+  private previousLod = new Map<string, RoadLod>();
   private lastRefreshDuration = 0;
   private refreshCount = 0;
   private lastSegmentCount = 0;
@@ -77,6 +250,8 @@ export class RoadManager {
     this.roadSource = source;
   }
 
+  /** Render origin: the vehicle position at the last refresh. The custom
+   *  layer transform is built from this; geometry is offset to match. */
   getOrigin(): GeoPoint {
     return this.origin;
   }
@@ -94,7 +269,12 @@ export class RoadManager {
   }
 
   getActiveSegmentCount(): number {
-    return this.activeSlotCount;
+    return this.activeSlots.size;
+  }
+
+  /** Total pooled slots ever allocated (active + free for reuse). */
+  getPooledSlotCount(): number {
+    return this.allSlots.length;
   }
 
   getLastSegmentCount(): number {
@@ -102,17 +282,45 @@ export class RoadManager {
   }
 
   /**
-   * Query the road network around the vehicle and update the 3D road meshes.
-   * Returns the road segments used for vehicle physics (snapping to roads).
+   * Query the road network around the vehicle and update the 3D road
+   * meshes (Requirement 4.8: roads ahead appear, roads behind are
+   * released back to the pool). `renderDistance` is clamped to the 500m
+   * requirement; the performance monitor may pass less to hold 30 FPS.
+   * Returns the road segments used for vehicle physics (snapping).
    */
-  refresh(position: GeoPoint, renderDistance: number): RoadPhysicsSegment[] {
+  refresh(position: GeoPoint, renderDistance: number = ROAD_RENDER_DISTANCE): RoadPhysicsSegment[] {
     const started = performance.now();
-    this.origin = { ...position };
-    this.converter.setOrigin(position);
-    this.generator.setOrigin(position);
-
     const physicsSegments: RoadPhysicsSegment[] = [];
     this.lastSegmentCount = 0;
+
+    if (!Number.isFinite(position.lng) || !Number.isFinite(position.lat)) {
+      this.hideAll();
+      this.lastRefreshDuration = performance.now() - started;
+      return physicsSegments;
+    }
+
+    const radius = Number.isFinite(renderDistance)
+      ? Math.max(0, Math.min(ROAD_RENDER_DISTANCE, renderDistance))
+      : ROAD_RENDER_DISTANCE;
+
+    this.origin = { ...position };
+    this.converter.setOrigin(position);
+
+    if (
+      !this.geometryOrigin ||
+      metersBetween(this.geometryOrigin, position) > RECENTER_DISTANCE
+    ) {
+      this.geometryOrigin = { ...position };
+      this.releaseAllSlots();
+      this.previousLod.clear();
+    }
+    this.geometryConverter.setOrigin(this.geometryOrigin);
+    this.generator.setOrigin(this.geometryOrigin);
+    // Shift geometry (built relative to geometryOrigin) into render-local
+    // space (relative to the vehicle at refresh time).
+    const offset = this.converter.toLocal(this.geometryOrigin);
+    this.group.position.set(offset.x, 0, offset.z);
+    const vehicleLocal = this.geometryConverter.toLocal(position);
 
     if (!this.roadSource) {
       this.hideAll();
@@ -132,17 +340,9 @@ export class RoadManager {
       return physicsSegments;
     }
 
-    let features: maplibregl.MapGeoJSONFeature[] = [];
-    try {
-      features = this.map.querySourceFeatures(this.roadSource, {
-        sourceLayer: 'transportation',
-      }) as maplibregl.MapGeoJSONFeature[];
-    } catch {
-      features = [];
-    }
-
+    const features = this.queryRoadFeatures(source);
     const candidates: Candidate[] = [];
-    const seen = new Set<string>();
+    const seenLines = new Set<string>();
 
     for (const feature of features) {
       const roadClass = String(feature.properties?.class ?? '');
@@ -157,106 +357,177 @@ export class RoadManager {
           : geometry.type === 'MultiLineString'
             ? (geometry.coordinates as [number, number][][])
             : [];
-      if (!lines.length) continue;
 
-      for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-        const line = lines[lineIndex];
-        if (line.length < 2) continue;
+      for (const line of lines) {
+        if (!line || line.length < 2) continue;
+        if (line.some((c) => !c || !Number.isFinite(c[0]) || !Number.isFinite(c[1]))) continue;
 
-        const first = line[0];
-        const last = line[line.length - 1];
-        const key = `${feature.id ?? feature.properties?.id ?? ''}:${lineIndex}:${first[0].toFixed(6)},${first[1].toFixed(6)}:${last[0].toFixed(6)},${last[1].toFixed(6)}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
+        // querySourceFeatures returns the same feature once per tile it
+        // touches. Dedupe on the full coordinate sequence (either
+        // direction): endpoint-only keys both kept exact duplicates with
+        // different ids and dropped distinct lines sharing endpoints.
+        const forward = line.map((c) => `${c[0].toFixed(6)},${c[1].toFixed(6)}`).join(';');
+        const reverse = line
+          .slice()
+          .reverse()
+          .map((c) => `${c[0].toFixed(6)},${c[1].toFixed(6)}`)
+          .join(';');
+        const lineKey = forward < reverse ? forward : reverse;
+        if (seenLines.has(lineKey)) continue;
+        seenLines.add(lineKey);
 
-        let minDistance = Infinity;
-        for (const coordinate of line) {
-          const distance = metersBetween(position, { lng: coordinate[0], lat: coordinate[1] });
-          if (distance < minDistance) minDistance = distance;
-        }
+        const localPoints = line.map((c) =>
+          this.geometryConverter.toLocal({ lng: c[0], lat: c[1] }),
+        );
+        // Distance to the line itself, not just its vertices: a long
+        // straight road can pass within 500m with both endpoints far away.
+        const minDistance = polylineDistanceToPoint(localPoints, vehicleLocal);
         if (minDistance > MAX_PHYSICS_DISTANCE) continue;
 
-        // Physics road segments (used by the vehicle snapping logic)
+        // Physics road segments (used by the vehicle snapping logic),
+        // limited to sub-segments actually near the vehicle.
         for (let i = 1; i < line.length; i++) {
+          if (
+            pointToSegmentDistance(vehicleLocal, localPoints[i - 1], localPoints[i]) >
+            MAX_PHYSICS_DISTANCE
+          ) {
+            continue;
+          }
           const a = { lng: line[i - 1][0], lat: line[i - 1][1] };
           const b = { lng: line[i][0], lat: line[i][1] };
-          if (metersBetween(a, b) > 0.2) physicsSegments.push({ a, b });
+          if (metersBetween(a, b) > 0.2) {
+            const width = roadWidthForClass(roadClass);
+            physicsSegments.push({ a, b, width, lanes: lanesForWidth(width) });
+          }
         }
 
-        if (minDistance > renderDistance) continue;
+        if (minDistance > radius) continue;
 
         const width = roadWidthForClass(roadClass);
-        candidates.push({
-          data: {
-            id: key,
-            coordinates: line,
+        const pieces = clipPolylineToCircle(localPoints, vehicleLocal, radius);
+        for (const piece of pieces) {
+          const coordinates = piece.points.map((p) => this.geometryConverter.toLngLatTuple(p));
+          const geometryKey = [
             width,
-            lanes: lanesForWidth(width),
-            roadClass,
-          },
-          distance: minDistance,
-        });
+            piece.extendStart ? 1 : 0,
+            piece.extendEnd ? 1 : 0,
+            coordinates.map((c) => `${c[0].toFixed(6)},${c[1].toFixed(6)}`).join(';'),
+          ].join('|');
+          const distance = polylineDistanceToPoint(piece.points, vehicleLocal);
+          const lod = lodForDistance(distance, this.previousLod.get(geometryKey));
+          candidates.push({
+            data: {
+              id: geometryKey,
+              coordinates,
+              width,
+              lanes: lanesForWidth(width),
+              roadClass,
+              extendStart: piece.extendStart,
+              extendEnd: piece.extendEnd,
+            },
+            distance,
+            key: `${lod}|${geometryKey}`,
+            geometryKey,
+            localPoints: piece.points,
+          });
+        }
       }
     }
 
     this.lastSegmentCount = physicsSegments.length;
 
     candidates.sort((a, b) => a.distance - b.distance);
-    const selected = candidates.slice(0, MAX_SLOTS);
+    const selected: Candidate[] = [];
+    const selectedKeys = new Set<string>();
+    for (const candidate of candidates) {
+      if (selected.length >= MAX_ROAD_SLOTS) break;
+      if (selectedKeys.has(candidate.key)) continue;
+      selectedKeys.add(candidate.key);
+      selected.push(candidate);
+    }
 
-    for (let i = 0; i < selected.length; i++) {
-      const slot = this.ensureSlot(i);
-      const candidate = selected[i];
-      const lod: RoadLod =
-        candidate.distance < LOD_NEAR_DISTANCE
-          ? 'full'
-          : candidate.distance < LOD_MEDIUM_DISTANCE
-            ? 'medium'
-            : 'far';
+    const nextActive = new Map<string, RoadSlot>();
+    const nextPreviousLod = new Map<string, RoadLod>();
+    // First claim unchanged segments, then release everything else back
+    // to the pool BEFORE acquiring slots for new segments, so the pool
+    // stays bounded by MAX_ROAD_SLOTS even under complete churn.
+    const toGenerate: Candidate[] = [];
+    for (const candidate of selected) {
+      const lod = candidate.key.slice(0, candidate.key.indexOf('|')) as RoadLod;
+      nextPreviousLod.set(candidate.geometryKey, lod);
+      const existing = this.activeSlots.get(candidate.key);
+      if (existing) {
+        this.activeSlots.delete(candidate.key);
+        nextActive.set(candidate.key, existing);
+      } else {
+        toGenerate.push(candidate);
+      }
+    }
+    for (const slot of this.activeSlots.values()) this.releaseSlot(slot);
+    this.activeSlots.clear();
 
+    for (const candidate of toGenerate) {
+      const lod = candidate.key.slice(0, candidate.key.indexOf('|')) as RoadLod;
+      const slot = this.acquireSlot();
+      slot.key = candidate.key;
       const surfaceData = this.generator.generateSurfaceData(candidate.data, lod);
       const markingData = this.generator.generateMarkingData(candidate.data, lod);
       slot.hasSurface = slot.surface.setData(surfaceData);
       slot.hasMarkings = slot.markings.setData(markingData);
 
-      // Local bounding sphere for frustum culling (task 3.8)
+      // Local bounding sphere for frustum culling (task 3.8). The radius
+      // padding covers road width, miter spikes and intersection extension.
       let minX = Infinity;
       let maxX = -Infinity;
       let minZ = Infinity;
       let maxZ = -Infinity;
-      for (const coordinate of candidate.data.coordinates) {
-        const local = this.converter.toLocal({ lng: coordinate[0], lat: coordinate[1] });
+      for (const local of candidate.localPoints) {
         if (local.x < minX) minX = local.x;
         if (local.x > maxX) maxX = local.x;
         if (local.z < minZ) minZ = local.z;
         if (local.z > maxZ) maxZ = local.z;
       }
-      const centerX = (minX + maxX) / 2;
-      const centerZ = (minZ + maxZ) / 2;
-      slot.center.set(centerX, 0.5, centerZ);
+      slot.center.set((minX + maxX) / 2, 0.5, (minZ + maxZ) / 2);
       slot.radius = Math.hypot((maxX - minX) / 2, (maxZ - minZ) / 2) + candidate.data.width;
+      nextActive.set(candidate.key, slot);
     }
 
-    for (let i = selected.length; i < this.activeSlotCount; i++) {
-      this.slots[i].surface.clear();
-      this.slots[i].markings.clear();
-      this.slots[i].hasSurface = false;
-      this.slots[i].hasMarkings = false;
-    }
-    this.activeSlotCount = selected.length;
+    this.activeSlots = nextActive;
+    this.previousLod = nextPreviousLod;
     this.refreshCount++;
     this.lastRefreshDuration = performance.now() - started;
     return physicsSegments;
   }
 
+  private queryRoadFeatures(
+    source: maplibregl.Source,
+  ): maplibregl.MapGeoJSONFeature[] {
+    if (!this.roadSource) return [];
+    try {
+      // GeoJSON sources have no source-layer; vector sources need it.
+      if ((source as { type?: string }).type === 'geojson') {
+        return this.map.querySourceFeatures(this.roadSource) as maplibregl.MapGeoJSONFeature[];
+      }
+      return this.map.querySourceFeatures(this.roadSource, {
+        sourceLayer: 'transportation',
+      }) as maplibregl.MapGeoJSONFeature[];
+    } catch {
+      try {
+        return this.map.querySourceFeatures(this.roadSource) as maplibregl.MapGeoJSONFeature[];
+      } catch {
+        return [];
+      }
+    }
+  }
+
   /**
-   * Frustum culling: hide road segments whose bounding sphere is outside the
-   * camera frustum (task 3.8). Uses the combined map projection matrix.
+   * Frustum culling: hide road segments whose bounding sphere is outside
+   * the camera frustum (task 3.8). The frustum is in render-local space,
+   * so slot centers (geometry space) are shifted by the group offset.
    */
   cull(frustum: THREE.Frustum): void {
-    for (let i = 0; i < this.activeSlotCount; i++) {
-      const slot = this.slots[i];
-      this.tmpSphere.center.copy(slot.center);
+    for (const slot of this.activeSlots.values()) {
+      this.tmpSphere.center.copy(slot.center).add(this.group.position);
       this.tmpSphere.radius = slot.radius;
       const visible = frustum.intersectsSphere(this.tmpSphere);
       slot.surface.setVisible(visible && slot.hasSurface);
@@ -264,35 +535,63 @@ export class RoadManager {
     }
   }
 
-  private ensureSlot(index: number): RoadSlot {
-    while (this.slots.length <= index) {
-      const surface = new PooledMesh(this.surfaceMaterial, SURFACE_VERTEX_CAPACITY, {
-        receiveShadow: true,
-        renderOrder: 1,
-      });
-      const markings = new PooledMesh(this.markingMaterial, MARKING_VERTEX_CAPACITY, {
-        renderOrder: 2,
-      });
-      this.group.add(surface.mesh, markings.mesh);
-      this.slots.push({
-        surface,
-        markings,
-        center: new THREE.Vector3(),
-        radius: 0,
-        hasSurface: false,
-        hasMarkings: false,
-      });
+  /** Release all pooled geometry and materials. */
+  dispose(): void {
+    this.releaseAllSlots();
+    for (const slot of this.allSlots) {
+      slot.surface.dispose();
+      slot.markings.dispose();
     }
-    return this.slots[index];
+    this.allSlots.length = 0;
+    this.freeSlots.length = 0;
+    this.group.clear();
+    this.surfaceMaterial.map?.dispose();
+    this.surfaceMaterial.bumpMap?.dispose();
+    this.surfaceMaterial.dispose();
+    this.markingMaterial.dispose();
+    this.generator.dispose();
+  }
+
+  private acquireSlot(): RoadSlot {
+    const free = this.freeSlots.pop();
+    if (free) return free;
+    const surface = new PooledMesh(this.surfaceMaterial, SURFACE_VERTEX_CAPACITY, {
+      receiveShadow: true,
+      renderOrder: 1,
+    });
+    const markings = new PooledMesh(this.markingMaterial, MARKING_VERTEX_CAPACITY, {
+      renderOrder: 2,
+    });
+    this.group.add(surface.mesh, markings.mesh);
+    const slot: RoadSlot = {
+      surface,
+      markings,
+      center: new THREE.Vector3(),
+      radius: 0,
+      hasSurface: false,
+      hasMarkings: false,
+      key: '',
+    };
+    this.allSlots.push(slot);
+    return slot;
+  }
+
+  private releaseSlot(slot: RoadSlot): void {
+    slot.surface.clear();
+    slot.markings.clear();
+    slot.hasSurface = false;
+    slot.hasMarkings = false;
+    slot.key = '';
+    this.freeSlots.push(slot);
+  }
+
+  private releaseAllSlots(): void {
+    for (const slot of this.activeSlots.values()) this.releaseSlot(slot);
+    this.activeSlots.clear();
   }
 
   private hideAll(): void {
-    for (const slot of this.slots) {
-      slot.surface.clear();
-      slot.markings.clear();
-      slot.hasSurface = false;
-      slot.hasMarkings = false;
-    }
-    this.activeSlotCount = 0;
+    this.releaseAllSlots();
+    this.previousLod.clear();
   }
 }

@@ -16,7 +16,7 @@ import {
   type GeoPoint,
   type LocalPoint,
 } from '../utils/CoordinateConverter';
-import type { RoadSegmentData } from './RoadNetwork';
+import { effectiveRoadWidth, type RoadSegmentData } from './RoadNetwork';
 import { createAsphaltMaterial, createMarkingMaterial } from './RoadMaterial';
 
 export type RoadLod = 'full' | 'medium' | 'far';
@@ -100,33 +100,98 @@ export function calculateRoadNormals(vertices: Float32Array): Float32Array {
   return normals;
 }
 
-function computeTangents(path: LocalPoint[]): LocalPoint[] {
-  const tangents: LocalPoint[] = [];
+interface Tangent extends LocalPoint {
+  /**
+   * Miter scale for lateral offsets at this point: 1/cos(half the turn
+   * angle), so the road keeps its full width through a bend instead of
+   * pinching on the outside of the corner. Clamped so very sharp turns
+   * bevel instead of spiking.
+   */
+  miter: number;
+}
+
+const MAX_MITER_SCALE = 2;
+
+function computeTangents(path: LocalPoint[]): Tangent[] {
+  const tangents: Tangent[] = [];
   const n = path.length;
   for (let i = 0; i < n; i++) {
-    let tx = 0;
-    let tz = 0;
-    if (i === 0) {
-      tx = path[1].x - path[0].x;
-      tz = path[1].z - path[0].z;
-    } else if (i === n - 1) {
-      tx = path[n - 1].x - path[n - 2].x;
-      tz = path[n - 1].z - path[n - 2].z;
-    } else {
-      const ax = path[i + 1].x - path[i].x;
-      const az = path[i + 1].z - path[i].z;
-      const bx = path[i].x - path[i - 1].x;
-      const bz = path[i].z - path[i - 1].z;
-      const al = Math.hypot(ax, az) || 1;
-      const bl = Math.hypot(bx, bz) || 1;
-      tx = ax / al + bx / bl;
-      tz = az / al + bz / bl;
+    if (i === 0 || i === n - 1) {
+      const a = i === 0 ? path[0] : path[n - 2];
+      const b = i === 0 ? path[1] : path[n - 1];
+      const length = Math.hypot(b.x - a.x, b.z - a.z) || 1;
+      tangents.push({ x: (b.x - a.x) / length, z: (b.z - a.z) / length, miter: 1 });
+      continue;
     }
-    const length = Math.hypot(tx, tz) || 1;
-    tangents.push({ x: tx / length, z: tz / length });
+    const ax = path[i + 1].x - path[i].x;
+    const az = path[i + 1].z - path[i].z;
+    const bx = path[i].x - path[i - 1].x;
+    const bz = path[i].z - path[i - 1].z;
+    const al = Math.hypot(ax, az) || 1;
+    const bl = Math.hypot(bx, bz) || 1;
+    const outX = ax / al, outZ = az / al;
+    const inX = bx / bl, inZ = bz / bl;
+    const sumX = outX + inX;
+    const sumZ = outZ + inZ;
+    const sumLength = Math.hypot(sumX, sumZ);
+    if (sumLength < 1e-6) {
+      // Hairpin reversal: the averaged direction vanishes. Keep the
+      // incoming direction so offsets do not collapse to zero width.
+      tangents.push({ x: inX, z: inZ, miter: 1 });
+      continue;
+    }
+    const tx = sumX / sumLength;
+    const tz = sumZ / sumLength;
+    const cosHalfTurn = Math.max(1 / MAX_MITER_SCALE, tx * outX + tz * outZ);
+    tangents.push({ x: tx, z: tz, miter: 1 / cosHalfTurn });
   }
   return tangents;
 }
+
+/**
+ * Douglas-Peucker simplification for lower LODs (task 6.1: medium/far
+ * roads get fewer vertices, not just fewer columns/markings). Endpoints
+ * are always preserved so intersections still line up.
+ */
+export function simplifyPath(path: LocalPoint[], epsilon: number): LocalPoint[] {
+  if (path.length <= 2 || epsilon <= 0) return path.map((p) => ({ ...p }));
+  const keep = new Array<boolean>(path.length).fill(false);
+  keep[0] = true;
+  keep[path.length - 1] = true;
+  const stack: [number, number][] = [[0, path.length - 1]];
+  while (stack.length) {
+    const [start, end] = stack.pop()!;
+    const a = path[start];
+    const b = path[end];
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const length = Math.hypot(dx, dz);
+    let maxDistance = 0;
+    let maxIndex = -1;
+    for (let i = start + 1; i < end; i++) {
+      const distance =
+        length < 1e-9
+          ? Math.hypot(path[i].x - a.x, path[i].z - a.z)
+          : Math.abs(dz * path[i].x - dx * path[i].z + b.x * a.z - b.z * a.x) / length;
+      if (distance > maxDistance) {
+        maxDistance = distance;
+        maxIndex = i;
+      }
+    }
+    if (maxIndex > 0 && maxDistance > epsilon) {
+      keep[maxIndex] = true;
+      stack.push([start, maxIndex], [maxIndex, end]);
+    }
+  }
+  return path.filter((_, i) => keep[i]).map((p) => ({ ...p }));
+}
+
+/** Path simplification tolerance per LOD, in meters. */
+const LOD_SIMPLIFY_EPSILON: Record<RoadLod, number> = {
+  full: 0,
+  medium: 0.35,
+  far: 1.2,
+};
 
 function cumulativeDistances(path: LocalPoint[]): number[] {
   const result = [0];
@@ -142,23 +207,32 @@ function cumulativeDistances(path: LocalPoint[]): number[] {
  * Extend the first and last point by half the road width so connected
  * segments overlap at intersections (Requirement 4.6).
  */
-function extendPathForIntersections(path: LocalPoint[], width: number): LocalPoint[] {
+function extendPathForIntersections(
+  path: LocalPoint[],
+  width: number,
+  extendStart = true,
+  extendEnd = true,
+): LocalPoint[] {
   if (path.length < 2) return path.map((p) => ({ ...p }));
   const extended = path.map((p) => ({ ...p }));
   const pad = width / 2;
   const n = path.length;
 
-  const firstDx = path[1].x - path[0].x;
-  const firstDz = path[1].z - path[0].z;
-  const firstLength = Math.hypot(firstDx, firstDz) || 1;
-  extended[0].x -= (firstDx / firstLength) * pad;
-  extended[0].z -= (firstDz / firstLength) * pad;
+  if (extendStart) {
+    const firstDx = path[1].x - path[0].x;
+    const firstDz = path[1].z - path[0].z;
+    const firstLength = Math.hypot(firstDx, firstDz) || 1;
+    extended[0].x -= (firstDx / firstLength) * pad;
+    extended[0].z -= (firstDz / firstLength) * pad;
+  }
 
-  const lastDx = path[n - 1].x - path[n - 2].x;
-  const lastDz = path[n - 1].z - path[n - 2].z;
-  const lastLength = Math.hypot(lastDx, lastDz) || 1;
-  extended[n - 1].x += (lastDx / lastLength) * pad;
-  extended[n - 1].z += (lastDz / lastLength) * pad;
+  if (extendEnd) {
+    const lastDx = path[n - 1].x - path[n - 2].x;
+    const lastDz = path[n - 1].z - path[n - 2].z;
+    const lastLength = Math.hypot(lastDx, lastDz) || 1;
+    extended[n - 1].x += (lastDx / lastLength) * pad;
+    extended[n - 1].z += (lastDz / lastLength) * pad;
+  }
 
   return extended;
 }
@@ -181,11 +255,21 @@ export class RoadGeometryGenerator {
     return this.converter;
   }
 
+  /** Release the standalone-mesh materials (and their texture). */
+  dispose(): void {
+    this.asphaltMaterial.map?.dispose();
+    this.asphaltMaterial.bumpMap?.dispose();
+    this.asphaltMaterial.dispose();
+    this.markingMaterial.dispose();
+  }
+
   /** Convert a segment's lng/lat path to local meters, removing duplicate points. */
   toLocalPath(coordinates: [number, number][]): LocalPoint[] {
     const path: LocalPoint[] = [];
     for (const coordinate of coordinates) {
+      if (!coordinate || !Number.isFinite(coordinate[0]) || !Number.isFinite(coordinate[1])) continue;
       const point = this.converter.toLocal({ lng: coordinate[0], lat: coordinate[1] });
+      if (!Number.isFinite(point.x) || !Number.isFinite(point.z)) continue;
       const last = path[path.length - 1];
       if (last && Math.hypot(point.x - last.x, point.z - last.z) < 0.05) continue;
       path.push(point);
@@ -258,11 +342,19 @@ export class RoadGeometryGenerator {
    * the ground so the road reads as a solid 3D object (Requirement 4.3).
    */
   generateSurfaceData(segment: RoadSegmentData, lod: RoadLod = 'full'): RoadMeshData {
-    const basePath = this.toLocalPath(segment.coordinates);
+    const rawPath = this.toLocalPath(segment.coordinates);
+    if (rawPath.length < 2) return emptyMeshData();
+    const basePath = simplifyPath(rawPath, LOD_SIMPLIFY_EPSILON[lod]);
     if (basePath.length < 2) return emptyMeshData();
 
-    const width = segment.width;
-    const extended = extendPathForIntersections(basePath, width);
+    // Requirement 4.2 holds regardless of what width the data carried.
+    const width = effectiveRoadWidth(segment.width);
+    const extended = extendPathForIntersections(
+      basePath,
+      width,
+      segment.extendStart ?? true,
+      segment.extendEnd ?? true,
+    );
     const columns = this.columnsFor(width, lod);
     const tangents = computeTangents(extended);
     const cumulative = cumulativeDistances(extended);
@@ -276,10 +368,12 @@ export class RoadGeometryGenerator {
       const point = extended[pointIndex];
       const tangent = tangents[pointIndex];
       const column = columns[columnIndex];
-      // Left normal of tangent (tx, tz) is (-tz, tx).
+      // Left normal of tangent (tx, tz) is (-tz, tx). The miter scale
+      // keeps the full road width through bends.
+      const offset = column.offset * tangent.miter;
       return {
-        x: point.x - tangent.z * column.offset,
-        z: point.z + tangent.x * column.offset,
+        x: point.x - tangent.z * offset,
+        z: point.z + tangent.x * offset,
       };
     };
 
@@ -315,24 +409,55 @@ export class RoadGeometryGenerator {
       }
     }
 
-    // Side walls for near roads (visible thickness)
-    if (lod === 'full') {
-      const sideColumns = [0, columns.length - 1];
-      for (const columnIndex of sideColumns) {
-        for (let i = 0; i < extended.length - 1; i++) {
-          const topA = vertexAt(i, columnIndex);
-          const topB = vertexAt(i + 1, columnIndex);
-          const u0 = cumulative[i] / UV_SCALE;
-          const u1 = cumulative[i + 1] / UV_SCALE;
+    // Side walls at every LOD: Requirement 4.3 (visible thickness >= 0.1m)
+    // applies to the whole rendered surface, not only near roads. Winding
+    // flips per side so both walls' normals point outward.
+    for (const columnIndex of [0, columns.length - 1]) {
+      const outward = columnIndex === 0 ? 1 : -1;
+      for (let i = 0; i < extended.length - 1; i++) {
+        const topA = vertexAt(i, columnIndex);
+        const topB = vertexAt(i + 1, columnIndex);
+        const u0 = cumulative[i] / UV_SCALE;
+        const u1 = cumulative[i + 1] / UV_SCALE;
 
+        if (outward > 0) {
           pushVertex(topA, y, u0, 0, 0.55);
           pushVertex(topB, y, u1, 0, 0.55);
           pushVertex(topB, 0, u1, 0.05, 0.55);
-
           pushVertex(topA, y, u0, 0, 0.55);
           pushVertex(topB, 0, u1, 0.05, 0.55);
           pushVertex(topA, 0, u0, 0.05, 0.55);
+        } else {
+          pushVertex(topA, y, u0, 0, 0.55);
+          pushVertex(topB, 0, u1, 0.05, 0.55);
+          pushVertex(topB, y, u1, 0, 0.55);
+          pushVertex(topA, y, u0, 0, 0.55);
+          pushVertex(topA, 0, u0, 0.05, 0.55);
+          pushVertex(topB, 0, u1, 0.05, 0.55);
         }
+      }
+    }
+
+    // End caps so a road end (or a clipped render-radius end) reads as a
+    // solid slab instead of a hollow shell.
+    for (const pointIndex of [0, extended.length - 1]) {
+      const left = vertexAt(pointIndex, 0);
+      const right = vertexAt(pointIndex, columns.length - 1);
+      const u = cumulative[pointIndex] / UV_SCALE;
+      if (pointIndex === 0) {
+        pushVertex(left, y, u, 0, 0.55);
+        pushVertex(right, 0, u, 0.05, 0.55);
+        pushVertex(right, y, u, 0, 0.55);
+        pushVertex(left, y, u, 0, 0.55);
+        pushVertex(left, 0, u, 0.05, 0.55);
+        pushVertex(right, 0, u, 0.05, 0.55);
+      } else {
+        pushVertex(left, y, u, 0, 0.55);
+        pushVertex(right, y, u, 0, 0.55);
+        pushVertex(right, 0, u, 0.05, 0.55);
+        pushVertex(left, y, u, 0, 0.55);
+        pushVertex(right, 0, u, 0.05, 0.55);
+        pushVertex(left, 0, u, 0.05, 0.55);
       }
     }
 
@@ -353,11 +478,13 @@ export class RoadGeometryGenerator {
    */
   generateMarkingData(segment: RoadSegmentData, lod: RoadLod = 'full'): RoadMeshData {
     if (lod === 'far') return emptyMeshData();
-    const path = this.toLocalPath(segment.coordinates);
+    const rawPath = this.toLocalPath(segment.coordinates);
+    if (rawPath.length < 2) return emptyMeshData();
+    const path = simplifyPath(rawPath, LOD_SIMPLIFY_EPSILON[lod]);
     if (path.length < 2) return emptyMeshData();
 
     const buffer: MarkingBuffer = { positions: [], uvs: [], colors: [] };
-    const width = segment.width;
+    const width = effectiveRoadWidth(segment.width);
 
     if (lod === 'full') {
       const tangents = computeTangents(path);
@@ -403,12 +530,13 @@ export class RoadGeometryGenerator {
     };
   }
 
-  private offsetPath(path: LocalPoint[], tangents: LocalPoint[], offset: number): LocalPoint[] {
+  private offsetPath(path: LocalPoint[], tangents: Tangent[], offset: number): LocalPoint[] {
     return path.map((point, index) => {
       const tangent = tangents[index];
+      const scaled = offset * tangent.miter;
       return {
-        x: point.x - tangent.z * offset,
-        z: point.z + tangent.x * offset,
+        x: point.x - tangent.z * scaled,
+        z: point.z + tangent.x * scaled,
       };
     });
   }
@@ -458,10 +586,32 @@ export class RoadGeometryGenerator {
     color: [number, number, number],
     out: MarkingBuffer,
   ): void {
+    // Build a continuous strip with per-point (mitered) normals. Independent
+    // per-span quads leave wedge gaps on the outside of every bend.
+    if (path.length < 2) return;
+    const tangents = computeTangents(path);
+    const half = width / 2;
+    const cumulative = cumulativeDistances(path);
+    const left: LocalPoint[] = [];
+    const right: LocalPoint[] = [];
+    for (let i = 0; i < path.length; i++) {
+      const tangent = tangents[i];
+      const offset = half * tangent.miter;
+      left.push({ x: path[i].x - tangent.z * offset, z: path[i].z + tangent.x * offset });
+      right.push({ x: path[i].x + tangent.z * offset, z: path[i].z - tangent.x * offset });
+    }
+    const push = (point: LocalPoint, u: number, v: number): void => {
+      out.positions.push(point.x, y, point.z);
+      out.uvs.push(u, v);
+      out.colors.push(color[0], color[1], color[2]);
+    };
     for (let i = 0; i < path.length - 1; i++) {
-      const a = path[i];
-      const b = path[i + 1];
-      this.appendQuad(a.x, a.z, b.x, b.z, width, y, color, out);
+      push(left[i], cumulative[i], 0);
+      push(left[i + 1], cumulative[i + 1], 0);
+      push(right[i], cumulative[i], 1);
+      push(right[i], cumulative[i], 1);
+      push(left[i + 1], cumulative[i + 1], 0);
+      push(right[i + 1], cumulative[i + 1], 1);
     }
   }
 

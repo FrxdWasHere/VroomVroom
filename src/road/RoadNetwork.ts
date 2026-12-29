@@ -16,6 +16,15 @@ export interface RoadSegmentData {
   lanes: number;
   /** OpenMapTiles road class */
   roadClass: string;
+  /**
+   * Whether the generator may extend this end by half the road width so it
+   * overlaps a connecting road at an intersection (Requirement 4.6).
+   * Defaults to true; RoadManager sets false for ends it created by
+   * clipping a longer line to the render radius, where there is no
+   * junction and extension would just be a stub past the render distance.
+   */
+  extendStart?: boolean;
+  extendEnd?: boolean;
 }
 
 export interface RoadNode {
@@ -85,7 +94,48 @@ export function roadWidthForClass(roadClass: string): number {
 }
 
 export function lanesForWidth(width: number): number {
+  if (!Number.isFinite(width)) return 2;
   return Math.max(2, Math.round(width / 3.5));
+}
+
+/**
+ * Effective rendered width for a segment: never below the 6m two-lane
+ * minimum (Requirement 4.2), even if caller/tile data says otherwise.
+ */
+export const MAX_ROAD_WIDTH = 50;
+
+export function effectiveRoadWidth(width: number): number {
+  if (!Number.isFinite(width) || width <= 0) return MIN_ROAD_WIDTH;
+  return Math.min(MAX_ROAD_WIDTH, Math.max(MIN_ROAD_WIDTH, width));
+}
+
+/** Liang-Barsky segment vs axis-aligned rectangle intersection. */
+function segmentIntersectsBounds(
+  a: Point,
+  b: Point,
+  bounds: BoundingBox,
+): boolean {
+  const dx = b.lng - a.lng;
+  const dy = b.lat - a.lat;
+  let t0 = 0;
+  let t1 = 1;
+  const edges: [number, number][] = [
+    [-dx, a.lng - bounds.minLng],
+    [dx, bounds.maxLng - a.lng],
+    [-dy, a.lat - bounds.minLat],
+    [dy, bounds.maxLat - a.lat],
+  ];
+  for (const [p, q] of edges) {
+    if (p === 0) {
+      if (q < 0) return false;
+    } else {
+      const t = q / p;
+      if (p < 0) t0 = Math.max(t0, t);
+      else t1 = Math.min(t1, t);
+      if (t0 > t1) return false;
+    }
+  }
+  return true;
 }
 
 export class RoadNetwork {
@@ -111,19 +161,27 @@ export class RoadNetwork {
           connections: [],
         });
       }
+      // Record adjacency both ways so intersections are traversable.
+      const nodeA = this.nodes.get(segment.nodeA)!;
+      const nodeB = this.nodes.get(segment.nodeB)!;
+      if (segment.nodeA !== segment.nodeB) {
+        if (!nodeA.connections.includes(segment.nodeB)) nodeA.connections.push(segment.nodeB);
+        if (!nodeB.connections.includes(segment.nodeA)) nodeB.connections.push(segment.nodeA);
+      }
     }
   }
 
   getSegmentsInBounds(bounds: BoundingBox): RoadSegment[] {
     const result: RoadSegment[] = [];
     for (const segment of this.segments.values()) {
-      const inBounds = segment.coordinates.some(
-        (point) =>
-          point.lng >= bounds.minLng &&
-          point.lng <= bounds.maxLng &&
-          point.lat >= bounds.minLat &&
-          point.lat <= bounds.maxLat,
-      );
+      // A long segment can cross the bounds with no vertex inside them,
+      // so test each sub-segment's bounding box against the bounds.
+      let inBounds = false;
+      for (let i = 0; i < segment.coordinates.length && !inBounds; i++) {
+        const a = segment.coordinates[i];
+        const b = segment.coordinates[Math.min(i + 1, segment.coordinates.length - 1)];
+        inBounds = segmentIntersectsBounds(a, b, bounds);
+      }
       if (inBounds) result.push(segment);
     }
     return result;
@@ -134,10 +192,18 @@ export class RoadNetwork {
     let bestDistance = Infinity;
     const latScale = 111_320 * Math.cos((point.lat * Math.PI) / 180);
     for (const segment of this.segments.values()) {
-      for (const coordinate of segment.coordinates) {
-        const dx = (coordinate.lng - point.lng) * latScale;
-        const dy = (coordinate.lat - point.lat) * 111_320;
-        const distance = Math.hypot(dx, dy);
+      // Distance to each sub-segment, not just to its vertices: the
+      // nearest point on a long straight road is usually mid-span.
+      for (let i = 0; i < segment.coordinates.length; i++) {
+        const a = segment.coordinates[i];
+        const b = segment.coordinates[Math.min(i + 1, segment.coordinates.length - 1)];
+        const ax = (a.lng - point.lng) * latScale;
+        const ay = (a.lat - point.lat) * 111_320;
+        const dx = (b.lng - a.lng) * latScale;
+        const dy = (b.lat - a.lat) * 111_320;
+        const lengthSq = dx * dx + dy * dy;
+        const t = lengthSq > 0 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / lengthSq)) : 0;
+        const distance = Math.hypot(ax + t * dx, ay + t * dy);
         if (distance < bestDistance) {
           bestDistance = distance;
           best = segment;

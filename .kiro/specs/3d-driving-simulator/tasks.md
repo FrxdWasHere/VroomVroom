@@ -174,3 +174,11 @@ If performance issues arise:
 4. Provide overhead-only mode as fallback
 
 Each task is feature-flagged internally to enable/disable during development.
+
+## Verification (2026-12-29)
+
+All tasks 1-7 audited against requirements.md/design.md and the code;
+gaps found were fixed rather than re-ticked. Automated verification:
+213 unit tests pass (`npm test`) and `npm run build` succeeds.
+Live browser/FPS/visual verification still requires running the game
+(`npm run dev`) - map tiles and routing need internet access.

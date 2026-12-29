@@ -1,15 +1,28 @@
 /**
- * DriveModel - Lightweight arcade driving model.
+ * DriveModel - Lightweight arcade racing drive model.
  *
- * Speed and heading are simulated with a simple bicycle steering model and a
- * speed-dependent steering limit. The gear and RPM values are visual readings
- * derived from speed (a simplified drivetrain), not a full engine simulation.
+ * Longitudinal: throttle/brake/reverse with aero drag, engine braking and an
+ * off-road penalty that applies under power too (not just while coasting).
+ * Brake wins over throttle when both are held, and braking/reversing stops
+ * cleanly at zero instead of jumping through it in one step.
+ *
+ * Steering: bicycle model whose lock is speed-sensitive in the physically
+ * consistent way - the limit is the angle that produces the capped lateral
+ * acceleration at the current speed (delta ~ atan(a * wheelbase / v^2)), so
+ * full lock at speed yaws the car exactly as much as the front wheels show.
+ * Steering at a standstill turns the front wheels but never the heading.
+ *
+ * Gear/RPM: ratio model. Each gear has a top speed at redline; RPM is
+ * proportional to road speed within the gear, so upshifts drop RPM by the
+ * ratio step. Part-throttle shifts earlier (automatic-style), full throttle
+ * holds each gear to redline.
  */
 
 import { wrapAngle } from '../utils/CoordinateConverter';
+import { VEHICLE_DIMENSIONS } from './VehicleDimensions';
 
 export interface DriveConfig {
-  /** Top speed in meters per second (about 120 km/h). */
+  /** Top speed in meters per second (44.4 m/s = 160 km/h). */
   maxSpeed: number;
   /** Reverse speed limit in meters per second. */
   reverseSpeed: number;
@@ -23,15 +36,16 @@ export interface DriveConfig {
 }
 
 export const DRIVE_CONFIG: DriveConfig = {
-  maxSpeed: 33.4,
+  maxSpeed: 44.4,
   reverseSpeed: 8,
-  engineAccel: 8.5,
-  brakeDecel: 16,
+  engineAccel: 9,
+  brakeDecel: 18,
   reverseAccel: 4.5,
-  wheelbase: 2.65,
+  // Must match the 3D model's axles; shared constant, not a copy.
+  wheelbase: VEHICLE_DIMENSIONS.wheelbase,
   maxSteerAngle: 0.55,
   steerSpeed: 9,
-  maxLateralAccel: 7.5,
+  maxLateralAccel: 8.5,
 };
 
 export interface DriveInput {
@@ -54,70 +68,186 @@ export interface DriveState {
 }
 
 export function createDriveState(heading = 0): DriveState {
-  return { speed: 0, heading, steerAngle: 0, throttle: 0 };
+  return {
+    speed: 0,
+    heading: Number.isFinite(heading) ? wrapAngle(heading) : 0,
+    steerAngle: 0,
+    throttle: 0,
+  };
 }
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+function finiteOr(value: number, fallback: number): number {
+  return Number.isFinite(value) ? value : fallback;
+}
+
 /**
- * Advance the driving model by one step.
- * Steering only changes the heading while the vehicle moves, so holding A or D
- * at a standstill does not spin the vehicle or swing the camera.
+ * Steering lock available at a speed. Full lock (31.5 degrees) for parking,
+ * shrinking with v^2 so the resulting lateral acceleration stays at the cap:
+ * about 17 degrees at 30 km/h, 5 degrees at 60 km/h, 1.7 degrees at
+ * 120 km/h. Monotonically decreasing in |speed|.
+ */
+export function steerLimitForSpeed(
+  speedMs: number,
+  config: DriveConfig = DRIVE_CONFIG,
+): number {
+  const speedAbs = Math.abs(finiteOr(speedMs, 0));
+  if (speedAbs < 0.01) return config.maxSteerAngle;
+  const latLimited = Math.atan(
+    (config.maxLateralAccel * config.wheelbase) / (speedAbs * speedAbs),
+  );
+  return Math.min(config.maxSteerAngle, latLimited);
+}
+
+/**
+ * Steering input from held keys: A/D only. Arrow keys deliberately do not
+ * steer (they may still be bound to other controls by the caller), and
+ * holding both A and D cancels out.
+ */
+export function steerInputFromKeys(keys: Iterable<string>): number {
+  let left = false;
+  let right = false;
+  for (const key of keys) {
+    const normalized = key.toLowerCase();
+    if (normalized === 'a') left = true;
+    else if (normalized === 'd') right = true;
+  }
+  return (right ? 1 : 0) - (left ? 1 : 0);
+}
+
+/**
+ * Distance from a road centerline to the center of its right-hand lane
+ * (right-hand traffic: the outermost lane on the driver's right). For a
+ * 6 m two-lane road that is 1.5 m, for 7 m it is 1.75 m, and for a 14 m
+ * four-lane road it is 5.25 m - a fixed offset would put the car in an
+ * inner lane on wide roads. Falls back to a typical two-lane offset when
+ * the road geometry is unknown/invalid.
+ */
+export function rightLaneOffsetMeters(roadWidth: number, laneCount?: number): number {
+  if (!Number.isFinite(roadWidth) || roadWidth <= 0) return 1.65;
+  const lanes =
+    laneCount !== undefined && Number.isFinite(laneCount) && laneCount >= 1
+      ? Math.round(laneCount)
+      : Math.max(2, Math.round(roadWidth / 3.5));
+  const laneWidth = roadWidth / lanes;
+  const offset = roadWidth / 2 - laneWidth / 2;
+  // Keep the whole car on the road even if a lane is narrower than the car.
+  const maxOffset = Math.max(0, roadWidth / 2 - VEHICLE_DIMENSIONS.width / 2);
+  return clamp(offset, 0, maxOffset);
+}
+
+/**
+ * Turn `heading` toward the road direction, choosing the road direction
+ * (angle or angle + PI) that faces the way the car already faces, and
+ * optionally capping how far it may turn in this call. Callers that snap
+ * the car onto a road can use this to keep the visual heading aligned with
+ * the road instead of pointing diagonally across it, while still letting
+ * steering bias which segment is chosen at an intersection.
+ */
+export function alignHeadingToRoad(
+  heading: number,
+  roadAngle: number,
+  maxTurnRad = Number.POSITIVE_INFINITY,
+): number {
+  const current = finiteOr(heading, 0);
+  if (!Number.isFinite(roadAngle)) return wrapAngle(current);
+  const oriented =
+    Math.cos(roadAngle - current) < 0 ? roadAngle + Math.PI : roadAngle;
+  const delta = wrapAngle(oriented - current);
+  const cap = Number.isFinite(maxTurnRad) ? Math.abs(maxTurnRad) : Math.abs(delta);
+  return wrapAngle(current + clamp(delta, -cap, cap));
+}
+
+/** Decelerate toward zero by `amount` m/s without crossing it. */
+function decayTowardZero(speed: number, amount: number): number {
+  if (speed > 0) return Math.max(0, speed - amount);
+  if (speed < 0) return Math.min(0, speed + amount);
+  return 0;
+}
+
+/**
+ * Advance the driving model by one step. Returns the step actually applied
+ * (dt clamped to [0, 0.1]) so callers integrate position with the same dt
+ * the physics used. Steering only changes the heading while the vehicle
+ * moves, so holding A or D at a standstill does not spin the vehicle or
+ * swing the camera - the front wheels still turn visually.
  */
 export function stepDrive(
   state: DriveState,
   input: DriveInput,
   dt: number,
   config: DriveConfig = DRIVE_CONFIG,
-): void {
-  const step = clamp(dt, 0, 0.1);
-  if (step <= 0) return;
-  const steerInput = clamp(input.steer, -1, 1);
+): number {
+  const step = clamp(finiteOr(dt, 0), 0, 0.1);
+  if (step <= 0) return 0;
+
+  // Sanitize state so one bad frame can never poison the run with NaN.
+  state.speed = clamp(finiteOr(state.speed, 0), -config.reverseSpeed, config.maxSpeed);
+  state.heading = wrapAngle(finiteOr(state.heading, 0));
+  state.steerAngle = clamp(finiteOr(state.steerAngle, 0), -config.maxSteerAngle, config.maxSteerAngle);
+  state.throttle = clamp(finiteOr(state.throttle, 0), 0, 1);
+
+  const steerInput = clamp(finiteOr(input.steer, 0), -1, 1);
+  // Brake wins when both pedals are held.
+  const braking = input.brake;
+  const accelerating = input.accelerate && !braking;
+  const grip = input.onRoad ? 1 : 0.7;
 
   // Longitudinal control
-  if (input.accelerate) {
-    state.throttle = Math.min(1, state.throttle + step * 6);
-    if (state.speed < -0.2) {
-      state.speed += config.brakeDecel * step;
+  if (braking) {
+    state.throttle = Math.max(0, state.throttle - step * 10);
+    if (state.speed > 0) {
+      // Stop exactly at zero; reversing starts on the next step.
+      state.speed = Math.max(0, state.speed - config.brakeDecel * grip * step);
     } else {
-      const headroom = 1 - Math.pow(state.speed / config.maxSpeed, 2) * 0.85;
-      state.speed += config.engineAccel * Math.max(0.15, headroom) * step;
+      state.speed -= config.reverseAccel * grip * step;
     }
-  } else if (input.brake) {
-    state.throttle = 0;
-    if (state.speed > 0.4) {
-      state.speed -= config.brakeDecel * step;
+  } else if (accelerating) {
+    state.throttle = Math.min(1, state.throttle + step * 6);
+    if (state.speed < 0) {
+      state.speed = Math.min(0, state.speed + config.brakeDecel * grip * step);
     } else {
-      state.speed -= config.reverseAccel * step;
+      const speedFraction = state.speed / config.maxSpeed;
+      const taper = 1 - speedFraction * speedFraction * 0.6;
+      const surfaceFactor = input.onRoad ? 1 : 0.45;
+      state.speed += config.engineAccel * taper * surfaceFactor * step;
     }
   } else {
     state.throttle = Math.max(0, state.throttle - step * 4);
+    // Engine braking while coasting (in addition to drag below).
+    state.speed = decayTowardZero(state.speed, 1.1 * step);
   }
 
-  // Rolling resistance and drag; off-road slows the vehicle much faster.
-  const surfaceDrag = input.onRoad ? 0.55 : 2.2;
-  const drag = input.accelerate || input.brake ? 0.05 : surfaceDrag;
-  state.speed -= state.speed * drag * step;
-  if (!input.accelerate && !input.brake && Math.abs(state.speed) < 0.2) {
+  // Aero + rolling drag, plus a heavy off-road penalty that applies under
+  // power and braking too, capping off-road speed well below road speed.
+  const aero = 0.0018 * state.speed * Math.abs(state.speed);
+  const rolling = 0.12;
+  const offRoad = input.onRoad ? 0 : 3.2;
+  const dragDecel = Math.abs(aero) + rolling + offRoad;
+  // While braking toward a stop the brake already accounts for the stop;
+  // drag must not push the car into reverse.
+  state.speed = decayTowardZero(state.speed, dragDecel * step);
+  if (!accelerating && !braking && Math.abs(state.speed) < 0.15) {
     state.speed = 0;
   }
   state.speed = clamp(state.speed, -config.reverseSpeed, config.maxSpeed);
 
-  // Steering (less lock at higher speed)
+  // Steering (speed-sensitive lock; see steerLimitForSpeed)
   const speedAbs = Math.abs(state.speed);
-  const steerLimit = config.maxSteerAngle * (6 / (6 + speedAbs));
-  const targetSteer = steerInput * steerLimit;
+  const targetSteer = steerInput * steerLimitForSpeed(state.speed, config);
   const steerAlpha = 1 - Math.exp(-config.steerSpeed * step);
   state.steerAngle += (targetSteer - state.steerAngle) * steerAlpha;
 
   if (speedAbs > 0.05) {
     let yawRate = (state.speed / config.wheelbase) * Math.tan(state.steerAngle);
-    const maxYaw = config.maxLateralAccel / Math.max(4, speedAbs);
+    const maxYaw = (config.maxLateralAccel * grip) / Math.max(4, speedAbs);
     yawRate = clamp(yawRate, -maxYaw, maxYaw);
     state.heading = wrapAngle(state.heading + yawRate * step);
   }
+  return step;
 }
 
 export interface DrivetrainInfo {
@@ -128,51 +258,88 @@ export interface DrivetrainInfo {
   redline: boolean;
 }
 
-/** Speed bands (km/h) for each simulated gear. */
-const GEAR_BANDS: Array<[number, number]> = [
-  [0, 26],
-  [22, 46],
-  [40, 70],
-  [62, 94],
-  [86, 120],
-  [110, 165],
-];
+/** Road speed (km/h) at redline in each forward gear. Top gear tops out at
+ *  the car's 160 km/h maximum, so every gear is reachable. */
+export const GEAR_TOP_KMH: readonly number[] = [42, 64, 90, 118, 142, 160];
 
 const IDLE_RPM = 900;
 const MAX_RPM = 6800;
-const REDLINE_RPM = 6000;
+const REDLINE_RPM = 6200;
+/** Reverse gear reaches redline at this road speed (km/h). */
+const REVERSE_TOP_KMH = 32;
 
 /**
- * Compute the gear and RPM reading for the HUD from the current speed.
+ * Compute the gear and RPM reading for the HUD from speed and throttle.
+ * RPM is proportional to road speed within a gear (fixed ratio), so it
+ * climbs to redline, drops by the ratio step on upshift, and never exceeds
+ * the limiter. Part throttle upshifts earlier; full throttle holds gears.
+ * Pass the previous numeric gear for shift hysteresis (no hunting around a
+ * shift point); without it the reading is a pure function of speed/throttle.
  */
-export function computeDrivetrain(speedMs: number, throttle: number): DrivetrainInfo {
-  const kmh = Math.abs(speedMs) * 3.6;
+export function computeDrivetrain(
+  speedMs: number,
+  throttle: number,
+  previousGear?: number,
+): DrivetrainInfo {
+  const speed = finiteOr(speedMs, 0);
+  const pedal = clamp(finiteOr(throttle, 0), 0, 1);
+  const kmh = Math.abs(speed) * 3.6;
   const rpmFractionFrom = (rpm: number) => clamp((rpm - 800) / (MAX_RPM - 800), 0, 1);
+  const info = (gear: string, rpm: number): DrivetrainInfo => {
+    const clamped = clamp(rpm, IDLE_RPM, MAX_RPM);
+    return {
+      gear,
+      rpm: Math.round(clamped),
+      rpmFraction: rpmFractionFrom(clamped),
+      redline: clamped >= REDLINE_RPM,
+    };
+  };
 
-  if (speedMs < -0.3) {
-    const rpm = IDLE_RPM + Math.min(1, Math.abs(speedMs) / 8) * 2800 + throttle * 600;
-    return { gear: 'R', rpm: Math.round(rpm), rpmFraction: rpmFractionFrom(rpm), redline: false };
+  if (speed < -0.3) {
+    return info('R', IDLE_RPM + (MAX_RPM - IDLE_RPM) * clamp(kmh / REVERSE_TOP_KMH, 0, 1));
   }
-  if (kmh < 0.8 && throttle < 0.05) {
-    return { gear: 'N', rpm: IDLE_RPM, rpmFraction: rpmFractionFrom(IDLE_RPM), redline: false };
+  if (kmh < 0.8 && pedal < 0.05) {
+    return info('N', IDLE_RPM);
   }
 
-  let gearIndex = GEAR_BANDS.length - 1;
-  for (let i = 0; i < GEAR_BANDS.length; i++) {
-    if (kmh <= GEAR_BANDS[i][1]) {
+  // Effective shift point: 55% of the gear's top speed at no throttle,
+  // redline at full throttle.
+  const shiftFraction = 0.55 + 0.45 * pedal;
+  let gearIndex = GEAR_TOP_KMH.length - 1;
+  for (let i = 0; i < GEAR_TOP_KMH.length; i++) {
+    if (kmh <= GEAR_TOP_KMH[i] * shiftFraction) {
       gearIndex = i;
       break;
     }
   }
-  const [low, high] = GEAR_BANDS[gearIndex];
-  const band = clamp((kmh - low) / Math.max(1, high - low), 0, 1);
-  let rpm = 1100 + band * 5200;
-  if (kmh < 2) rpm = IDLE_RPM + throttle * 1600;
 
-  return {
-    gear: String(gearIndex + 1),
-    rpm: Math.round(rpm),
-    rpmFraction: rpmFractionFrom(rpm),
-    redline: rpm >= REDLINE_RPM,
-  };
+  if (
+    previousGear !== undefined &&
+    Number.isInteger(previousGear) &&
+    previousGear >= 1 &&
+    previousGear <= GEAR_TOP_KMH.length
+  ) {
+    const prevIndex = previousGear - 1;
+    if (
+      gearIndex > prevIndex &&
+      kmh <= GEAR_TOP_KMH[prevIndex] * shiftFraction * 1.08
+    ) {
+      // Hold the previous gear through a small band above the shift point
+      // so a wavering throttle does not hunt between gears, but still
+      // upshift on a sustained lift-off.
+      gearIndex = prevIndex;
+    } else if (
+      gearIndex < prevIndex &&
+      kmh >= GEAR_TOP_KMH[prevIndex] * shiftFraction * 0.82
+    ) {
+      // Downshift only well below the shift point.
+      gearIndex = prevIndex;
+    }
+  }
+
+  const ratioRpm = (MAX_RPM * kmh) / GEAR_TOP_KMH[gearIndex];
+  // Launch: revs rise with the pedal while the clutch engages (first
+  // few km/h), then the fixed gear ratio takes over.
+  const launchRpm = IDLE_RPM + pedal * 2400 * clamp(1 - kmh / 3, 0, 1);
+  return info(String(gearIndex + 1), Math.max(ratioRpm, launchRpm, IDLE_RPM));
 }
