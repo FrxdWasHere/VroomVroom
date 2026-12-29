@@ -1,0 +1,256 @@
+{
+  "pbtResults": {},
+  "executionHistory": {
+    "1.1 Create ZoomManager class with configuration interface _Requirements: 1.1, 1.3_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385063
+      },
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445401484
+      }
+    ],
+    "1.2 Implement smooth interpolation with cubic easing _Requirements: 1.2, 1.5_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385124
+      },
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445407942
+      }
+    ],
+    "1.3 Add wheel event listener and integrate with map _Requirements: 1.1_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385183
+      }
+    ],
+    "1.4 Test zoom transitions from min to max range _Requirements: 1.3, 1.4_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385227
+      }
+    ],
+    "2.1 Create CameraController class with chase camera math _Requirements: 3.1, 3.2, 3.6_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385269
+      }
+    ],
+    "2.2 Implement camera damping and smooth following _Requirements: 3.4_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385315
+      }
+    ],
+    "2.3 Add look-ahead behavior for road visibility _Requirements: 3.5_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385358
+      }
+    ],
+    "2.4 Integrate zoom distance from ZoomManager _Requirements: 3.1_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385402
+      }
+    ],
+    "2.5 Add obstacle avoidance for camera clipping _Requirements: 3.7_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385442
+      }
+    ],
+    "2.6 Replace map.jumpTo() calls with CameraController _Requirements: 3.2, 3.3_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385482
+      }
+    ],
+    "3.1 Create RoadGeometryGenerator class _Requirements: 4.1, 4.8_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385535
+      }
+    ],
+    "3.2 Implement road mesh extrusion from coordinates _Requirements: 4.2, 4.3_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385573
+      }
+    ],
+    "3.3 Add lane marking generation (center and edge lines) _Requirements: 4.4, 4.5_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385620
+      }
+    ],
+    "3.4 Create asphalt road material with realistic appearance _Requirements: 4.7_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385670
+      }
+    ],
+    "3.5 Implement road segment pooling for performance _Requirements: 4.8_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385716
+      }
+    ],
+    "3.6 Add intersection handling for seamless transitions _Requirements: 4.6_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385760
+      }
+    ],
+    "3.7 Integrate with MapLibre vector tile queries _Requirements: 4.1_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385800
+      }
+    ],
+    "3.8 Add frustum culling for visible roads only _Requirements: 4.8_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385844
+      }
+    ],
+    "4.1 Create BuildingScaleAdjuster class _Requirements: 2.1, 2.2, 2.3_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385887
+      },
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445413093
+      }
+    ],
+    "4.2 Modify fill-extrusion layer paint properties _Requirements: 2.1, 2.2, 2.3_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385933
+      },
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445418567
+      }
+    ],
+    "4.3 Apply scaling on map style load event _Requirements: 2.5_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445385974
+      }
+    ],
+    "4.4 Test building visibility from chase camera _Requirements: 2.4_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445386016
+      }
+    ],
+    "5.1 Connect CameraController to game tick loop _Requirements: 5.1_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445386061
+      }
+    ],
+    "5.2 Update road geometry each frame based on vehicle position _Requirements: 5.3_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445386131
+      }
+    ],
+    "5.3 Adjust camera field of view to 60-75 degrees _Requirements: 5.2_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445386171
+      }
+    ],
+    "5.4 Preserve overhead view toggle functionality _Requirements: 5.6_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445386215
+      }
+    ],
+    "5.5 Verify all existing features still function _Requirements: 5.4_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445386255
+      }
+    ],
+    "5.6 Optimize rendering for 30+ FPS performance _Requirements: 5.5_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445386295
+      }
+    ],
+    "5.7 Add performance monitoring and frame time logging _Requirements: 5.5_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445386332
+      }
+    ],
+    "6.1 Implement level-of-detail (LOD) for distant roads _Requirements: 5.5_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445386386
+      }
+    ],
+    "6.2 Add road texture mapping for enhanced realism _Requirements: 4.7_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445386431
+      }
+    ],
+    "6.3 Implement dynamic shadows for roads and vehicle _Requirements: 5.1_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445386477
+      }
+    ],
+    "6.4 Add ambient occlusion for depth perception _Requirements: 5.1_": [
+      {
+        "executionId": "0bea92fd-1c8e-487a-ad58-e4eead377039",
+        "chatSessionId": "sess_d00e7880-7d53-464d-a8dc-d4809c5f995e",
+        "timestamp": 1798445386521
+      }
+    ]
+  }
+}

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#07111f" />
+    <title>World Driver</title>
+    <link rel="stylesheet" href="./src/style.css" />
+  </head>
+  <body>
+    <div id="app" class="mode-drive">
+      <div id="map"></div>
+      <div class="hud" aria-label="Driving HUD">
+        <header class="topbar">
+          <div class="brand"><span class="brand-mark">W</span><span>WORLD DRIVER</span></div>
+          <button class="mode-toggle active" id="street-toggle" type="button">2D MAP <span>V</span></button>
+        </header>
+
+        <div class="nav-banner" id="nav-banner">
+          <div class="nav-icon" id="nav-icon"></div>
+          <div class="nav-copy">
+            <div class="nav-instruction" id="nav-instruction">Route ahead</div>
+            <div class="nav-distance" id="nav-distance">—</div>
+          </div>
+        </div>
+
+        <div class="minimap-panel">
+          <canvas id="minimap"></canvas>
+        </div>
+
+        <aside class="mission-card">
+          <div class="eyebrow">ROUTE</div>
+          <div class="mission-meta">
+            <div class="metric">
+              <span class="metric-label">REMAINING</span>
+              <span class="metric-value" id="remaining">—</span>
+            </div>
+            <div class="metric metric-right">
+              <span class="metric-label">ETA</span>
+              <span class="metric-value" id="eta">—</span>
+            </div>
+          </div>
+          <div class="progress"><span id="progress-bar"></span></div>
+        </aside>
+
+        <div class="cluster">
+          <div class="tacho">
+            <svg viewBox="0 0 200 200" aria-hidden="true">
+              <path class="tacho-track" d="M 40.6 159.4 A 84 84 0 1 1 159.4 159.4" />
+              <path class="tacho-value" id="rpm-arc" d="M 40.6 159.4 A 84 84 0 1 1 159.4 159.4" />
+            </svg>
+            <div class="tacho-readout">
+              <span class="speed-value" id="speed">0</span>
+              <span class="speed-unit">km/h</span>
+              <span class="rpm-value" id="rpm">900 RPM</span>
+            </div>
+          </div>
+          <div class="gear-box">
+            <span class="metric-label">GEAR</span>
+            <span class="gear-value" id="gear">N</span>
+          </div>
+        </div>
+
+        <div class="status muted" id="status">Loading the city…</div>
+        <div class="controls">
+          <kbd>W</kbd><kbd>S</kbd><span>Drive</span>
+          <kbd>A</kbd><kbd>D</kbd><span>Steer</span>
+          <kbd>Scroll</kbd><span>Zoom</span>
+          <kbd>V</kbd><span>2D map</span>
+          <kbd>R</kbd><span>Restart</span>
+        </div>
+      </div>
+
+      <div class="arrival" id="arrival" hidden>
+        <div class="arrival-kicker">ROUTE COMPLETE</div>
+        <h1>You made it.</h1>
+        <p id="arrival-copy">Nice drive through the city.</p>
+        <button id="restart">Drive again</button>
+      </div>
+      <div class="attribution">© OpenStreetMap contributors · Map data via OpenFreeMap</div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
