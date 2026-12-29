@@ -250,3 +250,19 @@ describe('right lane / heading alignment helpers', () => {
     expect(partial).toBeCloseTo(0.1, 10);
   });
 });
+
+describe('fluid turning', () => {
+  it('yaw ramps smoothly with no frame-to-frame jerk spike on steer input/release', () => {
+    const s = createDriveState(0); s.speed = 15;
+    let prevYaw = 0; let maxJerk = 0;
+    for (let i = 0; i < 240; i++) {
+      const steer = i < 90 ? 1 : 0;
+      stepDrive(s, { accelerate: true, brake: false, steer, onRoad: true }, 1/60);
+      maxJerk = Math.max(maxJerk, Math.abs(s.yawRate - prevYaw));
+      prevYaw = s.yawRate;
+    }
+    expect(maxJerk).toBeLessThan(0.08); // rad/s change per frame, progressive
+    expect(Math.abs(s.yawRate)).toBeLessThan(0.05); // settles straight again
+    expect(Math.abs(s.steerAngle)).toBeLessThan(0.05);
+  });
+});

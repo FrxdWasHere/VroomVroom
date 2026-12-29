@@ -44,7 +44,7 @@ export const DRIVE_CONFIG: DriveConfig = {
   // Must match the 3D model's axles; shared constant, not a copy.
   wheelbase: VEHICLE_DIMENSIONS.wheelbase,
   maxSteerAngle: 0.55,
-  steerSpeed: 9,
+  steerSpeed: 6.5,
   maxLateralAccel: 8.5,
 };
 
@@ -65,6 +65,10 @@ export interface DriveState {
   steerAngle: number;
   /** 0..1 throttle amount, used for the RPM display. */
   throttle: number;
+  /** Smoothed yaw rate (rad/s) actually applied to heading. */
+  yawRate: number;
+  /** Steering angular velocity for the critically-damped steer spring. */
+  steerVelocity: number;
 }
 
 export function createDriveState(heading = 0): DriveState {
@@ -73,6 +77,8 @@ export function createDriveState(heading = 0): DriveState {
     heading: Number.isFinite(heading) ? wrapAngle(heading) : 0,
     steerAngle: 0,
     throttle: 0,
+    yawRate: 0,
+    steerVelocity: 0,
   };
 }
 
@@ -189,6 +195,8 @@ export function stepDrive(
   state.heading = wrapAngle(finiteOr(state.heading, 0));
   state.steerAngle = clamp(finiteOr(state.steerAngle, 0), -config.maxSteerAngle, config.maxSteerAngle);
   state.throttle = clamp(finiteOr(state.throttle, 0), 0, 1);
+  state.yawRate = finiteOr(state.yawRate, 0);
+  state.steerVelocity = finiteOr(state.steerVelocity, 0);
 
   const steerInput = clamp(finiteOr(input.steer, 0), -1, 1);
   // Brake wins when both pedals are held.
@@ -238,14 +246,24 @@ export function stepDrive(
   // Steering (speed-sensitive lock; see steerLimitForSpeed)
   const speedAbs = Math.abs(state.speed);
   const targetSteer = steerInput * steerLimitForSpeed(state.speed, config);
-  const steerAlpha = 1 - Math.exp(-config.steerSpeed * step);
-  state.steerAngle += (targetSteer - state.steerAngle) * steerAlpha;
+  // Critically-damped spring toward target lock: steering winds on and
+  // unwinds progressively (fluid turn-in / straightening) instead of the
+  // old exponential snap, with no overshoot oscillation.
+  const omega = config.steerSpeed;
+  const accel = omega * omega * (targetSteer - state.steerAngle) - 2 * omega * state.steerVelocity;
+  state.steerVelocity += accel * step;
+  state.steerAngle = clamp(state.steerAngle + state.steerVelocity * step, -config.maxSteerAngle, config.maxSteerAngle);
 
   if (speedAbs > 0.05) {
-    let yawRate = (state.speed / config.wheelbase) * Math.tan(state.steerAngle);
+    let targetYaw = (state.speed / config.wheelbase) * Math.tan(state.steerAngle);
     const maxYaw = (config.maxLateralAccel * grip) / Math.max(4, speedAbs);
-    yawRate = clamp(yawRate, -maxYaw, maxYaw);
-    state.heading = wrapAngle(state.heading + yawRate * step);
+    targetYaw = clamp(targetYaw, -maxYaw, maxYaw);
+    // Low-pass yaw so heading change ramps in/out smoothly frame to frame.
+    const yawAlpha = 1 - Math.exp(-7 * step);
+    state.yawRate += (targetYaw - state.yawRate) * yawAlpha;
+    state.heading = wrapAngle(state.heading + state.yawRate * step);
+  } else {
+    state.yawRate = 0;
   }
   return step;
 }

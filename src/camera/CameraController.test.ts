@@ -53,6 +53,7 @@ describe('CameraController math helpers', () => {
       expect(geometry.pitch).toBeLessThan(20);
       // atan2(8, 25 + 10) ≈ 12.87 degrees
       expect(geometry.pitch).toBeCloseTo((Math.atan2(8, 35) * 180) / Math.PI, 4);
+      expect(geometry.mapPitch).toBeCloseTo(90 - geometry.pitch, 4);
     });
 
     it('keeps pitch between 10 and 20 degrees across the whole zoom range', () => {
@@ -132,12 +133,12 @@ describe('CameraController behavior', () => {
     const pose = controller.getPose() as CameraPose;
     expect(pose).not.toBeNull();
     expect(pose.bearing).toBeCloseTo(0, 3);
-    expect(pose.pitch).toBeGreaterThanOrEqual(10);
-    expect(pose.pitch).toBeLessThanOrEqual(20);
+    expect(pose.pitch).toBeGreaterThanOrEqual(72);
+    expect(pose.pitch).toBeLessThanOrEqual(84);
     // Heading 0 = north (+z): camera sits south (-z) of the vehicle, target north (+z)
-    expect(controller.state.position.z).toBeLessThan(-20);
-    expect(controller.state.position.y).toBeCloseTo(8, 1);
-    expect(controller.state.targetPosition.z).toBeCloseTo(10, 3);
+    expect(controller.state.position.z).toBeLessThan(-9);
+    expect(controller.state.position.y).toBeCloseTo(3.6, 1);
+    expect(controller.state.targetPosition.z).toBeCloseTo(14, 3);
   });
 
   it('follows vehicle heading within 2 degrees while turning', () => {
@@ -163,8 +164,8 @@ describe('CameraController behavior', () => {
 
     const headingDeg = ((vehicleHeading * 180) / Math.PI) % 360;
     expect(angleDifferenceDegrees(pose.bearing, headingDeg)).toBeLessThanOrEqual(2);
-    expect(pose.pitch).toBeGreaterThanOrEqual(10);
-    expect(pose.pitch).toBeLessThanOrEqual(20);
+    expect(pose.pitch).toBeGreaterThanOrEqual(72);
+    expect(pose.pitch).toBeLessThanOrEqual(84);
   });
 
   it('keeps the zoom level steady while the vehicle moves (no zoom pumping)', () => {
@@ -183,8 +184,8 @@ describe('CameraController behavior', () => {
       };
       const pose = controller.update(vehiclePos, 0.4, 1 / 60);
       expect(Math.abs(pose.zoom - initialZoom)).toBeLessThan(0.001);
-      expect(pose.pitch).toBeGreaterThanOrEqual(10);
-      expect(pose.pitch).toBeLessThanOrEqual(20);
+      expect(pose.pitch).toBeGreaterThanOrEqual(72);
+      expect(pose.pitch).toBeLessThanOrEqual(84);
     }
   });
 
@@ -202,8 +203,8 @@ describe('CameraController behavior', () => {
 
     expect(farPose.distance).toBeGreaterThan(nearPose.distance);
     expect(farPose.zoom).toBeLessThan(nearPose.zoom);
-    expect(farPose.pitch).toBeGreaterThanOrEqual(10);
-    expect(farPose.pitch).toBeLessThanOrEqual(20);
+    expect(farPose.pitch).toBeGreaterThanOrEqual(72);
+    expect(farPose.pitch).toBeLessThanOrEqual(84);
   });
 });
 
@@ -217,33 +218,33 @@ describe('CameraController audit coverage (Tasks 1, 2, 7.1, 7.7)', () => {
     };
   }
 
-  it('defaults to 25m / 8m / damping 0.15 / look-ahead 10m / pitch 10-20', () => {
+  it('defaults to low chase 11m / 3.6m / look-ahead 14m / MapLibre pitch 72-84 (not top-down)', () => {
     const controller = new CameraController(new ZoomManager());
-    expect(controller.config.defaultDistance).toBe(25);
+    expect(controller.config.defaultDistance).toBe(11);
     expect(controller.config.minDistance).toBe(5);
     expect(controller.config.maxDistance).toBe(500);
-    expect(controller.config.height).toBe(8);
-    expect(controller.config.lookAheadDistance).toBe(10);
+    expect(controller.config.height).toBe(3.6);
+    expect(controller.config.lookAheadDistance).toBe(14);
     expect(controller.config.dampingFactor).toBe(0.15);
-    expect(controller.config.minPitchAngle).toBe(10);
-    expect(controller.config.maxPitchAngle).toBe(20);
+    expect(controller.config.minPitchAngle).toBe(6);
+    expect(controller.config.maxPitchAngle).toBe(18);
     expect(dampingAlpha(0.15, 1 / 60)).toBeCloseTo(0.15, 10);
     expect(dampingAlpha(0.15, 0)).toBe(0);
     expect(dampingAlpha(0.15, Number.NaN)).toBe(0);
 
     controller.reset(start, 0);
     const pose = controller.update(start, 0, 0);
-    expect(pose.distance).toBe(25);
-    expect(pose.height).toBeCloseTo(8, 5);
-    expect(pose.pitch).toBeGreaterThanOrEqual(10);
-    expect(pose.pitch).toBeLessThanOrEqual(20);
-    // Center is the look-ahead point, 10m ahead of the vehicle.
+    expect(pose.distance).toBe(11);
+    expect(pose.height).toBeCloseTo(3.6, 5);
+    expect(pose.pitch).toBeGreaterThanOrEqual(72);
+    expect(pose.pitch).toBeLessThanOrEqual(84);
+    // Center is the look-ahead point, 14m ahead of the vehicle.
     const offset = offsetMeters(start, pose.center);
-    expect(offset.north).toBeCloseTo(10, 3);
+    expect(offset.north).toBeCloseTo(14, 3);
     expect(offset.east).toBeCloseTo(0, 3);
   });
 
-  it('keeps pitch within 10-20 degrees at every zoom distance', () => {
+  it('keeps MapLibre pitch 72-84 (never top-down) at every zoom distance', () => {
     const zoomManager = new ZoomManager();
     const controller = new CameraController(zoomManager);
     controller.reset(start, 0);
@@ -251,8 +252,8 @@ describe('CameraController audit coverage (Tasks 1, 2, 7.1, 7.7)', () => {
       zoomManager.setZoom(distance);
       const pose = controller.update(start, 0, 0);
       expect(pose.distance).toBe(distance);
-      expect(pose.pitch).toBeGreaterThanOrEqual(10);
-      expect(pose.pitch).toBeLessThanOrEqual(20);
+      expect(pose.pitch).toBeGreaterThanOrEqual(72);
+      expect(pose.pitch).toBeLessThanOrEqual(84);
     }
   });
 
@@ -314,9 +315,9 @@ describe('CameraController audit coverage (Tasks 1, 2, 7.1, 7.7)', () => {
       pose = controller.update(pos, 0, 1 / 60);
       expect(angleDifferenceDegrees(pose.bearing, 0)).toBeLessThanOrEqual(0.001);
     }
-    // Look-ahead center settles 10m ahead of the (reversing) vehicle.
+    // Look-ahead center settles 14m ahead of the (reversing) vehicle.
     const offset = offsetMeters(pos, pose.center);
-    expect(offset.north).toBeCloseTo(10, 0);
+    expect(offset.north).toBeCloseTo(14, 0);
     expect(Math.abs(offset.east)).toBeLessThan(0.5);
   });
 
@@ -342,7 +343,7 @@ describe('CameraController audit coverage (Tasks 1, 2, 7.1, 7.7)', () => {
     expect(angleDifferenceDegrees(pose.bearing, (1.2 * 180) / Math.PI)).toBeLessThanOrEqual(0.001);
   });
 
-  it('keeps the look-ahead center 10m ahead at steady speed', () => {
+  it('keeps the look-ahead center 14m ahead at steady speed', () => {
     const controller = new CameraController(new ZoomManager());
     const heading = 0.4;
     controller.reset(start, heading);
@@ -358,7 +359,7 @@ describe('CameraController audit coverage (Tasks 1, 2, 7.1, 7.7)', () => {
     const offset = offsetMeters(pos, pose.center);
     const forward = offset.east * Math.sin(heading) + offset.north * Math.cos(heading);
     const lateral = offset.east * Math.cos(heading) - offset.north * Math.sin(heading);
-    expect(forward).toBeCloseTo(10, 0);
+    expect(forward).toBeCloseTo(14, 0);
     expect(Math.abs(lateral)).toBeLessThan(0.5);
   });
 
@@ -386,8 +387,8 @@ describe('CameraController audit coverage (Tasks 1, 2, 7.1, 7.7)', () => {
     let blockedPose = blocked.update(start, 0, 1 / 60);
     for (let frame = 0; frame < 600; frame++) blockedPose = blocked.update(start, 0, 1 / 60);
 
-    expect(blockedPose.pitch).toBeGreaterThan(20);
-    expect(blockedPose.pitch).toBeLessThanOrEqual(MAX_OBSTACLE_PITCH);
+    expect(blockedPose.pitch).toBeLessThan(72);
+    expect(blockedPose.pitch).toBeGreaterThanOrEqual(90 - MAX_OBSTACLE_PITCH);
     expect(blockedPose.height).toBeGreaterThan(clearPose.height);
     // Fixed zoom: distance, MapLibre zoom, and bearing are untouched.
     expect(blockedPose.distance).toBe(clearPose.distance);
@@ -396,11 +397,11 @@ describe('CameraController audit coverage (Tasks 1, 2, 7.1, 7.7)', () => {
     // The camera moves forward (less far behind) instead of zooming.
     expect(Math.abs(blocked.state.position.z)).toBeLessThan(Math.abs(clear.state.position.z));
 
-    // Building gone: pitch settles back into the normal 10-20 range.
+    // Building gone: pitch settles back to normal low-chase 72-84.
     buildingHeight = 0;
     for (let frame = 0; frame < 600; frame++) blockedPose = blocked.update(start, 0, 1 / 60);
-    expect(blockedPose.pitch).toBeGreaterThanOrEqual(10);
-    expect(blockedPose.pitch).toBeLessThanOrEqual(20);
+    expect(blockedPose.pitch).toBeGreaterThanOrEqual(72);
+    expect(blockedPose.pitch).toBeLessThanOrEqual(84);
     expect(blockedPose.zoom).toBeCloseTo(clearPose.zoom, 10);
   });
 
@@ -434,7 +435,7 @@ describe('CameraController audit coverage (Tasks 1, 2, 7.1, 7.7)', () => {
     expect(controller.config.minDistance).toBe(5);
     expect(controller.config.maxDistance).toBe(500);
     expect(controller.config.height).toBe(0);
-    expect(controller.config.lookAheadDistance).toBe(10);
+    expect(controller.config.lookAheadDistance).toBe(14);
     controller.reset(start, 0);
     const pose = controller.update(start, 0, 1 / 60);
     expect(Number.isFinite(pose.zoom)).toBe(true);

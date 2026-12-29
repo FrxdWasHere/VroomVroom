@@ -24,7 +24,7 @@ const CHASE_HORIZONTAL_FOV = 68;
 /** MapLibre's default vertical FOV, restored for the overhead 2D map. */
 const MAP_VERTICAL_FOV = 36.87;
 /** Default chase-camera distance in meters (also restored on restart). */
-const DEFAULT_DRIVE_ZOOM = 25;
+const DEFAULT_DRIVE_ZOOM = 11;
 /** Zoom the overhead 2D map starts at; afterwards it keeps its own zoom. */
 const MAP_MODE_ZOOM = 16.3;
 
@@ -33,7 +33,7 @@ const map = new maplibregl.Map({
   style: 'https://tiles.openfreemap.org/styles/liberty',
   center: [START.lng, START.lat],
   zoom: 20,
-  pitch: 15,
+  pitch: 82, // low chase POV; MapLibre pitch 0 would be top-down
   bearing: 0,
   attributionControl: false,
   dragRotate: false,
@@ -42,7 +42,7 @@ const map = new maplibregl.Map({
   keyboard: false,
   maxZoom: 24,
   minZoom: 10,
-  maxPitch: 60,
+  maxPitch: 85,
   // Wheel zoom is handled manually below: chase distance in drive mode,
   // map zoom in overhead mode.
   scrollZoom: false,
@@ -370,12 +370,21 @@ function driveVehicle(dt: number) {
   const proposed = movePoint(position, drive.heading, drive.speed * appliedDt);
   const snapped = snapToRoad(proposed, drive.heading);
   if (snapped && snapped.distance < 8) {
-    position = snapped.point;
+    // Fluid lane capture: ease toward the lane point instead of teleporting
+    // onto it every frame (the old hard snap made turns feel on-rails/jerky,
+    // especially when the nearest segment switched at intersections).
+    // Stronger pull when far from the lane or barely steering; weaker while
+    // the driver is actively steering so A/D visibly moves the car.
+    const steeringHard = Math.abs(steer) > 0;
+    const pullRate = steeringHard ? 2.2 : 4.5;
+    const blend = 1 - Math.exp(-pullRate * appliedDt);
+    position = {
+      lng: proposed.lng + (snapped.point.lng - proposed.lng) * blend,
+      lat: proposed.lat + (snapped.point.lat - proposed.lat) * blend,
+    };
     onRoad = true;
-    // Keep the nose aligned with the lane it is railed to (rate-limited so
-    // intersections do not snap-pop the heading).
     if (Math.abs(drive.speed) > 0.5) {
-      drive.heading = alignHeadingToRoad(drive.heading, snapped.angle, 1.8 * appliedDt);
+      drive.heading = alignHeadingToRoad(drive.heading, snapped.angle, 0.55 * appliedDt);
     }
   } else {
     position = proposed;
