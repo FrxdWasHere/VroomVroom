@@ -1,5 +1,19 @@
 # Implementation Plan
 
+> **Superseded in part (29 December 2026, Fred):** the drive POV is now
+> **locked** to the low chase framing (11 m behind, 3.6 m high, 14 m
+> look-ahead, near-horizon pitch). The cursor, scroll wheel, drag,
+> right-drag orbit/pitch, pinch and keyboard cannot change drive-mode
+> distance, height, pitch or bearing; only the car's position and heading
+> move the camera, and A/D steer only. Requirement 1 (wheel zoom) and
+> Requirement 3.1/3.5/3.6/3.7 (25 m / 8 m / 10 m look-ahead / obstacle
+> pitch) therefore no longer describe drive mode — wheel zoom applies to
+> the overhead 2D map only. The full racing HUD appears in **both** 2D and
+> 3D modes. Road coverage is best-effort from loaded tiles within the
+> adaptive render distance (180–500 m) and slot cap, not a guarantee of
+> every road within 500 m. Where this document conflicts with the above,
+> the amendment wins.
+
 ## Overview
 
 This plan implements the 3D Driving Simulator enhancement through five major workstreams: Zoom System, Camera System, Road Geometry, Building Scaling, and Integration. Each task is designed to be independently testable and builds incrementally toward the complete immersive driving experience.
@@ -61,6 +75,9 @@ The implementation leverages the existing MapLibre GL + Three.js rendering archi
   - [x] 7.5 Driving model: speed-sensitive steering, throttle/brake, gear and RPM readings
   - [x] 7.6 2D map preserved as a separate mode (V key or button), with its own zoom and controls
   - [x] 7.7 Keyboard: A/D only steer the vehicle; map keyboard handler disabled; no camera rotation on A/D
+  - [x] 7.8 Locked drive POV: cursor/wheel/drag/orbit/pinch cannot move the chase camera (supersedes Req 1 + 3.1/3.5/3.6/3.7 in drive mode)
+  - [x] 7.9 HUD in both 2D and 3D modes; polished flat motorsport styling
+  - [x] 7.10 Full audit fixes: 2D gesture follow, startup/re-route resilience, one-way roads, wrong-way status, restart/arrival state
 
 ## Task Dependency Graph
 

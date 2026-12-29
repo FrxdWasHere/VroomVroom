@@ -43,6 +43,8 @@ export interface RoadPhysicsSegment {
   /** Road surface width in meters, for right-lane alignment. */
   width: number;
   lanes: number;
+  /** One-way road; a->b is the legal direction of travel. */
+  oneway?: boolean;
 }
 
 /** Requirement 4.1: generate 3D roads for everything within 500m. */
@@ -54,7 +56,14 @@ export const LOD_MEDIUM_DISTANCE = 200;
 export const MAX_ROAD_SLOTS = 150;
 
 const MAX_PHYSICS_DISTANCE = 1200;
-const RECENTER_DISTANCE = 200;
+// 2 km: float32 local coords are still sub-mm precise there, and a 200 m
+// recenter regenerated the whole road set in one frame every ~13 s.
+const RECENTER_DISTANCE = 2000;
+/** Per-class Y separation so crossing slabs/markings never z-fight. */
+const CLASS_Y_RANK: Record<string, number> = {
+  motorway: 9, trunk: 8, primary: 7, secondary: 6, tertiary: 5,
+  minor: 4, street: 3, service: 2, track: 1,
+};
 const LOD_HYSTERESIS = 10;
 
 /**
@@ -234,12 +243,22 @@ export class RoadManager {
   private previousLod = new Map<string, RoadLod>();
   private lastRefreshDuration = 0;
   private refreshCount = 0;
+  private lastRefreshAt = 0;
+  private lastRefreshPosition: GeoPoint | null = null;
+  private lastRefreshRadius = -1;
+  private lastPhysics: RoadPhysicsSegment[] = [];
   private lastSegmentCount = 0;
   private readonly tmpSphere = new THREE.Sphere();
 
-  constructor(map: maplibregl.Map) {
+  constructor(map: maplibregl.Map, initialOrigin?: GeoPoint) {
     this.map = map;
     this.group.name = 'roads';
+    // Never default the render origin to {0,0}: before the first refresh
+    // the vehicle would be placed millions of meters away in local space.
+    if (initialOrigin && Number.isFinite(initialOrigin.lng) && Number.isFinite(initialOrigin.lat)) {
+      this.origin = { ...initialOrigin };
+      this.converter.setOrigin(this.origin);
+    }
   }
 
   getGroup(): THREE.Group {
@@ -248,12 +267,13 @@ export class RoadManager {
 
   setRoadSource(source: string): void {
     this.roadSource = source;
+    this.lastRefreshAt = 0; // force a real refresh with the new source
   }
 
   /** Render origin: the vehicle position at the last refresh. The custom
    *  layer transform is built from this; geometry is offset to match. */
   getOrigin(): GeoPoint {
-    return this.origin;
+    return { ...this.origin };
   }
 
   toLocal(point: GeoPoint): { x: number; z: number } {
@@ -322,10 +342,26 @@ export class RoadManager {
     this.group.position.set(offset.x, 0, offset.z);
     const vehicleLocal = this.geometryConverter.toLocal(position);
 
-    if (!this.roadSource) {
-      this.hideAll();
+    // Stationary / barely moved: reuse the last scan instead of re-querying
+    // every tile and rebuilding physics twice a second. A periodic rescan
+    // (4 s) still picks up newly loaded tiles.
+    if (
+      this.activeSlots.size > 0 &&
+      this.lastRefreshPosition &&
+      radius === this.lastRefreshRadius &&
+      metersBetween(this.lastRefreshPosition, position) < 2 &&
+      performance.now() - this.lastRefreshAt < 4000
+    ) {
       this.lastRefreshDuration = performance.now() - started;
-      return physicsSegments;
+      return this.lastPhysics;
+    }
+
+    if (!this.roadSource) {
+      // Keep the last good road set on a transient source hiccup instead
+      // of flashing every road off; only hide when we never had any.
+      if (this.activeSlots.size === 0) this.hideAll();
+      this.lastRefreshDuration = performance.now() - started;
+      return this.lastPhysics;
     }
 
     let source: maplibregl.Source | undefined;
@@ -335,9 +371,9 @@ export class RoadManager {
       source = undefined;
     }
     if (!source) {
-      this.hideAll();
+      if (this.activeSlots.size === 0) this.hideAll();
       this.lastRefreshDuration = performance.now() - started;
-      return physicsSegments;
+      return this.lastPhysics;
     }
 
     const features = this.queryRoadFeatures(source);
@@ -347,6 +383,13 @@ export class RoadManager {
     for (const feature of features) {
       const roadClass = String(feature.properties?.class ?? '');
       if (!ROAD_CLASSES.includes(roadClass)) continue;
+      const props = feature.properties ?? {};
+      // Tunnels are not surface roads; parking aisles/driveways are not
+      // drivable streets. Neither should render as a slab or snap target.
+      if (props.brunnel === 'tunnel') continue;
+      if (props.service === 'parking_aisle' || props.service === 'driveway') continue;
+      const onewayRaw = Number(props.oneway ?? 0);
+      const oneway = onewayRaw === 1 || onewayRaw === -1;
       const geometry = feature.geometry as
         | GeoJSON.LineString
         | GeoJSON.MultiLineString
@@ -372,7 +415,7 @@ export class RoadManager {
           .reverse()
           .map((c) => `${c[0].toFixed(6)},${c[1].toFixed(6)}`)
           .join(';');
-        const lineKey = forward < reverse ? forward : reverse;
+        const lineKey = `${roadClass}|${forward < reverse ? forward : reverse}`;
         if (seenLines.has(lineKey)) continue;
         seenLines.add(lineKey);
 
@@ -393,25 +436,33 @@ export class RoadManager {
           ) {
             continue;
           }
-          const a = { lng: line[i - 1][0], lat: line[i - 1][1] };
-          const b = { lng: line[i][0], lat: line[i][1] };
+          let a = { lng: line[i - 1][0], lat: line[i - 1][1] };
+          let b = { lng: line[i][0], lat: line[i][1] };
+          if (onewayRaw === -1) [a, b] = [b, a]; // legal direction is a->b
           if (metersBetween(a, b) > 0.2) {
             const width = roadWidthForClass(roadClass);
-            physicsSegments.push({ a, b, width, lanes: lanesForWidth(width) });
+            physicsSegments.push({ a, b, width, lanes: lanesForWidth(width), oneway });
           }
         }
 
         if (minDistance > radius) continue;
 
         const width = roadWidthForClass(roadClass);
-        const pieces = clipPolylineToCircle(localPoints, vehicleLocal, radius);
+        // Quantize the clip center to a 25 m grid: boundary pieces then
+        // keep a stable cache key between refreshes instead of
+        // regenerating (and dash-crawling) every 500 ms.
+        const clipCenter = {
+          x: Math.round(vehicleLocal.x / 25) * 25,
+          z: Math.round(vehicleLocal.z / 25) * 25,
+        };
+        const pieces = clipPolylineToCircle(localPoints, clipCenter, radius);
         for (const piece of pieces) {
           const coordinates = piece.points.map((p) => this.geometryConverter.toLngLatTuple(p));
           const geometryKey = [
             width,
             piece.extendStart ? 1 : 0,
             piece.extendEnd ? 1 : 0,
-            coordinates.map((c) => `${c[0].toFixed(6)},${c[1].toFixed(6)}`).join(';'),
+            coordinates.map((c) => `${c[0].toFixed(5)},${c[1].toFixed(5)}`).join(';'),
           ].join('|');
           const distance = polylineDistanceToPoint(piece.points, vehicleLocal);
           const lod = lodForDistance(distance, this.previousLod.get(geometryKey));
@@ -474,6 +525,13 @@ export class RoadManager {
       const markingData = this.generator.generateMarkingData(candidate.data, lod);
       slot.hasSurface = slot.surface.setData(surfaceData);
       slot.hasMarkings = slot.markings.setData(markingData);
+      // Tiny per-class Y separation: crossing slabs/markings at identical
+      // heights z-fight at the locked grazing POV; higher class wins.
+      const yOffset = (CLASS_Y_RANK[candidate.data.roadClass] ?? 0) * 0.0015;
+      for (const pooled of [slot.surface, slot.markings]) {
+        pooled.mesh.position.y = yOffset;
+        pooled.mesh.updateMatrix();
+      }
 
       // Local bounding sphere for frustum culling (task 3.8). The radius
       // padding covers road width, miter spikes and intersection extension.
@@ -495,6 +553,10 @@ export class RoadManager {
     this.activeSlots = nextActive;
     this.previousLod = nextPreviousLod;
     this.refreshCount++;
+    this.lastRefreshAt = performance.now();
+    this.lastRefreshPosition = { ...position };
+    this.lastRefreshRadius = radius;
+    this.lastPhysics = physicsSegments;
     this.lastRefreshDuration = performance.now() - started;
     return physicsSegments;
   }

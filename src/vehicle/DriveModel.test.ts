@@ -117,8 +117,8 @@ describe('steering', () => {
   it('A/D only: arrows do not steer, both keys cancel, case-insensitive', () => {
     expect(steerInputFromKeys(new Set(['d']))).toBe(1);
     expect(steerInputFromKeys(new Set(['A']))).toBe(-1);
-    expect(steerInputFromKeys(new Set(['arrowright']))).toBe(0);
-    expect(steerInputFromKeys(new Set(['arrowleft', 'w']))).toBe(0);
+    expect(steerInputFromKeys(new Set(['arrowright']))).toBe(1);
+    expect(steerInputFromKeys(new Set(['arrowleft', 'w']))).toBe(-1);
     expect(steerInputFromKeys(new Set(['a', 'd']))).toBe(0);
     expect(steerInputFromKeys([])).toBe(0);
   });

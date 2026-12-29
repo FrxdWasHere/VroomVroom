@@ -8,7 +8,7 @@ import { RoadManager } from './road/RoadManager';
 import { ROAD_THICKNESS } from './road/RoadGeometryGenerator';
 import { PerformanceMonitor } from './utils/PerformanceMonitor';
 import { metersBetween, movePoint, type GeoPoint } from './utils/CoordinateConverter';
-import { createDriveState, stepDrive, computeDrivetrain, rightLaneOffsetMeters, alignHeadingToRoad, laneAssistSteer } from './vehicle/DriveModel';
+import { createDriveState, stepDrive, computeDrivetrain, rightLaneOffsetMeters, alignHeadingToRoad, laneAssistSteer, steerInputFromKeys } from './vehicle/DriveModel';
 import { createVehicle, updateVehicleVisual } from './vehicle/VehicleModel';
 import { RouteNavigation } from './navigation/RouteNavigation';
 import { Hud, type HudTone } from './hud/Hud';
@@ -62,6 +62,15 @@ destinationMarker.className = 'destination-marker';
 destinationMarker.innerHTML = '<span></span>';
 new maplibregl.Marker({ element: destinationMarker }).setLngLat(DESTINATION as LngLatLike).addTo(map);
 
+// Player arrow for the overhead map: the 3D car is only a few pixels at
+// map zoom, so 2D mode gets a proper heading arrow (hidden in drive mode).
+const playerMarkerEl = document.createElement('div');
+playerMarkerEl.className = 'player-marker';
+playerMarkerEl.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 L19 21 L12 16.5 L5 21 Z"/></svg>';
+const playerMarker = new maplibregl.Marker({ element: playerMarkerEl, rotationAlignment: 'map' })
+  .setLngLat([START.lng, START.lat]).addTo(map);
+playerMarkerEl.style.display = 'none';
+
 // Three.js scene: vehicle and 3D roads
 const scene = new THREE.Scene();
 const camera = new THREE.Camera();
@@ -85,7 +94,7 @@ sun.shadow.normalBias = 0.02;
 scene.add(sun);
 scene.add(sun.target);
 
-const roadManager = new RoadManager(map);
+const roadManager = new RoadManager(map, START);
 scene.add(roadManager.getGroup());
 
 const zoomManager = new ZoomManager();
@@ -112,7 +121,7 @@ const routePreview = new MinimapRenderer(document.querySelector<HTMLCanvasElemen
 
 const drive = createDriveState();
 let position = { ...START };
-let running = false;
+let running = true; // driveable from the first frame; roads snap in when tiles land
 let completed = false;
 let drivingView = true;
 /** Overhead map zoom remembered while in drive mode (Task 7.6). */
@@ -120,8 +129,11 @@ let savedMapZoom = MAP_MODE_ZOOM;
 /** Last vehicle position the overhead map auto-followed to. */
 let lastFollowedPosition: Point | null = null;
 let statusOverride: string | null = 'LOADING THE CITY…';
+let loadStartedAt = performance.now();
+let mapLoaded = false;
+let snappedToRoadOnce = false;
 const keys = new Set<string>();
-type RoadSegment = { a: Point; b: Point; width?: number; lanes?: number };
+type RoadSegment = { a: Point; b: Point; width?: number; lanes?: number; oneway?: boolean };
 let roads: RoadSegment[] = [];
 let lastRoadRefresh = 0;
 let roadSource: string | undefined;
@@ -129,6 +141,16 @@ let onRoad = false;
 let routeCoords: [number, number][] = [];
 let lastRouteDisplayIndex = 0;
 let refetchingRoute = false;
+let originalRouteCoords: [number, number][] = [];
+let routeIsFallback = false;
+let offRouteSince = 0;
+let nextReplanAt = 0;
+let replanBackoffMs = 5000;
+let routeProgressOffset = 0;
+let routeJourneyTotal = 0;
+let wrongWayOnRoad = false;
+let userMapGesture = false;
+let followSuspendedFrom: Point | null = null;
 /** Incremented to invalidate an in-flight route re-plan (e.g. after restart). */
 let routeRefetchId = 0;
 let initialized = false;
@@ -136,27 +158,48 @@ let initialized = false;
 const arrivalEl = document.querySelector<HTMLElement>('#arrival')!;
 const arrivalCopyEl = document.querySelector<HTMLElement>('#arrival-copy')!;
 const streetToggleEl = document.querySelector<HTMLButtonElement>('#street-toggle')!;
+const streetToggleLabelEl = document.querySelector<HTMLElement>('#street-toggle-label');
+const scrollHintEl = document.querySelector<HTMLElement>('#scroll-hint');
 
-async function fetchRoute(from: Point, to: Point): Promise<[number, number][]> {
+interface FetchedRoute { coords: [number, number][]; fallback: boolean }
+
+async function fetchRoute(from: Point, to: Point): Promise<FetchedRoute> {
   try {
     const url = `https://router.project-osrm.org/route/v1/driving/${from.lng},${from.lat};${to.lng},${to.lat}?overview=full&geometries=geojson`;
-    const response = await fetch(url);
+    // A hung request must never wedge re-routing for the whole session.
+    const response = await fetch(url, { signal: AbortSignal.timeout(8000) });
     if (!response.ok) throw new Error('Route fetch failed');
     const data = await response.json();
-    if (data.code === 'Ok' && data.routes?.[0]?.geometry?.coordinates) {
-      return data.routes[0].geometry.coordinates;
+    const raw = data?.code === 'Ok' ? data.routes?.[0]?.geometry?.coordinates : null;
+    if (Array.isArray(raw)) {
+      const coords = raw.filter(
+        (c: unknown): c is [number, number] =>
+          Array.isArray(c) && Number.isFinite(c[0]) && Number.isFinite(c[1]),
+      );
+      if (coords.length >= 2) return { coords, fallback: false };
     }
     throw new Error('Invalid route response');
   } catch (error) {
     console.warn('Route fetch failed, using straight line:', error);
-    return [[from.lng, from.lat], [to.lng, to.lat]];
+    return { coords: [[from.lng, from.lat], [to.lng, to.lat]], fallback: true };
   }
 }
 
-function updateRouteDisplay() {
+function updateRouteDisplay(projectionPoint?: Point | null) {
   if (!routeCoords.length) return;
-  const remaining = routeCoords.slice(navigation.getProgressIndex());
-  if (remaining.length < 2) return;
+  const index = navigation.getProgressIndex();
+  const tail = routeCoords.slice(index + 1);
+  // Draw from the car's projection on the segment, not the segment's
+  // start vertex (which spurs backwards behind the car on long segments).
+  const head: [number, number] = projectionPoint
+    ? [projectionPoint.lng, projectionPoint.lat]
+    : routeCoords[Math.min(index, routeCoords.length - 1)];
+  const remaining: [number, number][] = [head, ...tail];
+  if (remaining.length < 2) {
+    const source = map.getSource('route') as maplibregl.GeoJSONSource | undefined;
+    source?.setData({ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: [] } });
+    return;
+  }
   const source = map.getSource('route') as maplibregl.GeoJSONSource | undefined;
   source?.setData({
     type: 'Feature',
@@ -171,20 +214,51 @@ function updateRouteDisplay() {
  */
 function refreshRoads() {
   if (!roadSource) return;
+  // Physics must come from tiles around the car at driving zoom. In the
+  // overhead map, a far pan / zoom-out would otherwise replace detailed
+  // segments with coarse geometry or clear the meshes.
+  if (!drivingView && (map.getZoom() < 14 || metersBetween(map.getCenter(), position) > 600)) {
+    lastRoadRefresh = performance.now();
+    return;
+  }
   const physics = roadManager.refresh(position, perf.renderDistance);
   lastRoadRefresh = performance.now();
-  if (physics.length) roads = physics;
+  if (physics.length) {
+    roads = physics;
+    if (!initialized) {
+      initialized = true;
+      statusOverride = null;
+      // First road data: settle the car onto its lane if it has not
+      // already driven away while the city was loading.
+      if (!snappedToRoadOnce && Math.abs(drive.speed) < 1 && metersBetween(position, START) < 60) {
+        snappedToRoadOnce = true;
+        const snapped = snapToRoad(position);
+        if (snapped && snapped.distance < 100) {
+          position = snapped.point;
+          drive.heading = snapped.angle;
+          onRoad = true;
+          cameraController.reset(position, drive.heading);
+          applyCurrentView();
+        }
+      }
+    }
+  }
 }
 
 /**
  * Find the closest road segment and return the point on the right lane.
  * The returned angle is the road direction, biased to match `direction`.
  */
-function snapToRoad(point: Point, direction?: number): { point: Point; angle: number; distance: number } | undefined {
-  let best: { point: Point; angle: number; distance: number; width?: number; lanes?: number } | undefined;
+function snapToRoad(
+  point: Point,
+  direction?: number,
+): { point: Point; angle: number; distance: number; width?: number; wrongWay: boolean } | undefined {
+  let best:
+    | { point: Point; angle: number; distance: number; width?: number; lanes?: number; wrongWay: boolean }
+    | undefined;
   let bestScore = Infinity;
   const scaleX = WORLD_SCALE * Math.cos(point.lat * Math.PI / 180);
-  for (const { a, b, width, lanes } of roads) {
+  for (const { a, b, width, lanes, oneway } of roads) {
     const ax = (a.lng - point.lng) * scaleX, ay = (a.lat - point.lat) * WORLD_SCALE;
     const dx = (b.lng - a.lng) * scaleX, dy = (b.lat - a.lat) * WORLD_SCALE;
     const lengthSq = dx * dx + dy * dy;
@@ -192,8 +266,15 @@ function snapToRoad(point: Point, direction?: number): { point: Point; angle: nu
     const t = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / lengthSq));
     const distance = Math.hypot(ax + t * dx, ay + t * dy);
     let angle = Math.atan2(dx, dy);
-    if (direction !== undefined && Math.cos(angle - direction) < 0) angle += Math.PI;
-    const score = distance + (direction === undefined ? 0 : (1 - Math.cos(angle - direction)) * 3);
+    // One-way: a->b is the legal direction; never flip it to match a
+    // wrong-way driver. Two-way segments bias to the driver's heading.
+    const wrongWay =
+      oneway === true && direction !== undefined && Math.cos(angle - direction) < 0;
+    if (!oneway && direction !== undefined && Math.cos(angle - direction) < 0) angle += Math.PI;
+    const score =
+      distance +
+      (direction === undefined || oneway ? 0 : (1 - Math.cos(angle - direction)) * 3) +
+      (wrongWay ? 2 : 0);
     if (score < bestScore) {
       bestScore = score;
       best = {
@@ -202,11 +283,12 @@ function snapToRoad(point: Point, direction?: number): { point: Point; angle: nu
         distance,
         width,
         lanes,
+        wrongWay,
       };
     }
   }
   if (!best) return undefined;
-  // Drive on the right-hand lane.
+  // Drive on the right-hand lane (of the legal direction on one-ways).
   best.point = movePoint(best.point, best.angle + Math.PI / 2, rightLaneOffsetMeters(best.width ?? 0, best.lanes));
   return best;
 }
@@ -241,7 +323,7 @@ const roadLayer: CustomLayerInterface = {
 
     const local = roadManager.toLocal(position);
     // Rest the vehicle on top of the road surface.
-    vehicle.root.position.set(local.x, ROAD_THICKNESS, local.z);
+    vehicle.root.position.set(local.x, onRoad ? ROAD_THICKNESS : 0, local.z);
     // Local +z points south, so a heading of 0 (north) faces -z in local space.
     vehicle.root.rotation.y = -drive.heading;
 
@@ -313,16 +395,19 @@ function applyCurrentView() {
 
 function reset() {
   position = { ...START };
-  drive.speed = 0;
-  drive.heading = 0;
-  drive.steerAngle = 0;
-  drive.throttle = 0;
+  // Whole drive state, not a subset: stale yawRate/steerVelocity used to
+  // kick the car/wheels when restarting mid-turn. Held keys are cleared
+  // so holding W through R (or on the arrival screen) cannot launch it.
+  Object.assign(drive, createDriveState());
+  keys.clear();
+  previousGear = undefined;
   completed = false;
   onRoad = false;
+  wrongWayOnRoad = false;
   arrivalEl.hidden = true;
 
   const snapped = snapToRoad(position);
-  if (snapped && snapped.distance < 100) {
+  if (snapped && snapped.distance < 30) {
     position = snapped.point;
     drive.heading = snapped.angle;
     onRoad = true;
@@ -335,13 +420,22 @@ function reset() {
   // A route re-plan started before the restart must not land afterwards.
   routeRefetchId++;
   refetchingRoute = false;
-
+  offRouteSince = 0;
+  nextReplanAt = 0;
+  replanBackoffMs = 5000;
+  routeProgressOffset = 0;
+  // Restore the ORIGINAL start->destination route, not whatever truncated
+  // re-plan was active when the previous run ended.
+  if (originalRouteCoords.length) routeCoords = originalRouteCoords;
+  routeJourneyTotal = 0;
   if (routeCoords.length) {
     navigation.setRoute(routeCoords);
+    routeJourneyTotal = navigation.getTotalDistance();
     lastRouteDisplayIndex = 0;
     updateRouteDisplay();
   }
-  if (running) statusOverride = null;
+  lastRoadRefresh = 0; // refresh physics around START promptly
+  if (initialized) statusOverride = null;
   applyCurrentView();
   updateDriveHud(0.05);
 }
@@ -352,6 +446,21 @@ function reset() {
  * overhead map zoom is saved on exit and restored on entry.
  * Route line, destination marker, HUD and driving controls are untouched.
  */
+function syncModeLayers() {
+  playerMarkerEl.style.display = drivingView ? 'none' : 'block';
+  roadManager.getGroup().visible = drivingView;
+  if (map.getLayer('3d-buildings')) {
+    map.setLayoutProperty('3d-buildings', 'visibility', drivingView ? 'visible' : 'none');
+  }
+  // POI/label symbol layers are expensive at chase pitch and clutter the
+  // driving view; the overhead map keeps its labels.
+  for (const layer of map.getStyle()?.layers ?? []) {
+    if (layer.type === 'symbol' && layer.id !== 'route-arrows') {
+      map.setLayoutProperty(layer.id, 'visibility', drivingView ? 'none' : 'visible');
+    }
+  }
+}
+
 function setDrivingView(enabled: boolean) {
   if (enabled === drivingView) return;
   if (enabled) {
@@ -363,15 +472,23 @@ function setDrivingView(enabled: boolean) {
     // FOV first, so the camera's zoom math uses the chase FOV immediately.
     applyCurrentView();
     hud.setMode('drive');
-    streetToggleEl.firstChild!.textContent = '2D MAP ';
+    if (streetToggleLabelEl) streetToggleLabelEl.textContent = '2D MAP';
+    streetToggleEl.title = 'Switch to 2D map (V)';
+    if (scrollHintEl) scrollHintEl.textContent = 'Locked POV';
   } else {
     drivingView = false;
+    followSuspendedFrom = null;
     syncMapInteractions();
     applyCurrentView();
     hud.setMode('map');
-    streetToggleEl.firstChild!.textContent = '3D DRIVE ';
+    if (streetToggleLabelEl) streetToggleLabelEl.textContent = '3D DRIVE';
+    streetToggleEl.title = 'Switch to 3D drive (V)';
+    if (scrollHintEl) scrollHintEl.textContent = 'Map zoom';
   }
-  streetToggleEl.classList.toggle('active', enabled);
+  // aria-pressed (mirrored by Hud.setMode) means "2D map on"; the active
+  // class means the same thing, not the opposite.
+  streetToggleEl.classList.toggle('active', !enabled);
+  syncModeLayers();
 }
 
 function driveVehicle(dt: number) {
@@ -380,16 +497,14 @@ function driveVehicle(dt: number) {
   // Task 7.7: A/D and Left/Right only steer the vehicle. Nothing here (or in
   // the map, whose keyboard handler is disabled) rotates the camera; the
   // chase camera auto-follows the vehicle heading in tick().
-  const steer =
-    (keys.has('d') || keys.has('arrowright') ? 1 : 0) -
-    (keys.has('a') || keys.has('arrowleft') ? 1 : 0);
+  const steer = steerInputFromKeys(keys);
 
   // Lane-keeping assist (real driving-game feel): when the driver is not
   // steering, gently steer toward the lane ahead; manual A/D always wins.
   let effectiveSteer = steer;
-  if (steer === 0 && Math.abs(drive.speed) > 1) {
+  if (steer === 0 && drive.speed > 1) {
     const lane = snapToRoad(position, drive.heading);
-    if (lane && lane.distance < 8) {
+    if (lane && !lane.wrongWay && lane.distance < Math.max(4, (lane.width ?? 7) / 2 + 2)) {
       const east = (lane.point.lng - position.lng) * 111320 * Math.cos((position.lat * Math.PI) / 180);
       const north = (lane.point.lat - position.lat) * 111320;
       const lateralRight = east * Math.cos(drive.heading) - north * Math.sin(drive.heading);
@@ -401,26 +516,49 @@ function driveVehicle(dt: number) {
 
   const proposed = movePoint(position, drive.heading, drive.speed * appliedDt);
   const snapped = snapToRoad(proposed, drive.heading);
-  if (snapped && snapped.distance < 8) {
+  const captureGate = snapped ? Math.max(4, (snapped.width ?? 7) / 2 + 2) : 0;
+  if (snapped && snapped.distance < captureGate) {
+    wrongWayOnRoad = snapped.wrongWay;
     // Fluid lane capture: ease toward the lane point instead of teleporting
     // onto it every frame (the old hard snap made turns feel on-rails/jerky,
     // especially when the nearest segment switched at intersections).
     // Stronger pull when far from the lane or barely steering; weaker while
     // the driver is actively steering so A/D visibly moves the car.
-    const steeringHard = Math.abs(steer) > 0;
-    const pullRate = steeringHard ? 1.2 : 2.6;
-    const blend = 1 - Math.exp(-pullRate * appliedDt);
-    position = {
-      lng: proposed.lng + (snapped.point.lng - proposed.lng) * blend,
-      lat: proposed.lat + (snapped.point.lat - proposed.lat) * blend,
-    };
+    // Lane capture is speed-gated: a parked car must not slide sideways
+    // into lane centre, and a wrong-way car is never pulled into the
+    // oncoming lane. Blend only the lateral component so translation
+    // speed stays honest.
+    if (!snapped.wrongWay && Math.abs(drive.speed) > 0.5) {
+      const steeringHard = Math.abs(steer) > 0;
+      const pullRate = steeringHard ? 1.2 : 2.6;
+      const blend = 1 - Math.exp(-pullRate * appliedDt);
+      const east = (snapped.point.lng - proposed.lng) * WORLD_SCALE * Math.cos((proposed.lat * Math.PI) / 180);
+      const north = (snapped.point.lat - proposed.lat) * WORLD_SCALE;
+      const sinH = Math.sin(drive.heading);
+      const cosH = Math.cos(drive.heading);
+      const lateralRight = east * cosH - north * sinH;
+      const corrected = movePoint(proposed, drive.heading + Math.PI / 2, lateralRight * blend);
+      position = corrected;
+    } else {
+      position = proposed;
+    }
     onRoad = true;
-    if (Math.abs(drive.speed) > 0.5) {
-      drive.heading = alignHeadingToRoad(drive.heading, snapped.angle, 0.55 * appliedDt);
+    // Heading alignment must never override the driver: at speed its old
+    // 0.55 rad/s exceeded total steering yaw authority, pinning the car
+    // to the segment. Only assist when not steering, error is small.
+    if (steer === 0 && !snapped.wrongWay && Math.abs(drive.speed) > 0.5) {
+      const headingErr = Math.atan2(
+        Math.sin(snapped.angle - drive.heading),
+        Math.cos(snapped.angle - drive.heading),
+      );
+      if (Math.abs(headingErr) < 0.35) {
+        drive.heading = alignHeadingToRoad(drive.heading, snapped.angle, 0.35 * appliedDt);
+      }
     }
   } else {
     position = proposed;
     onRoad = false;
+    wrongWayOnRoad = false;
   }
 
   if (metersBetween(position, DESTINATION) < 35) {
@@ -430,16 +568,22 @@ function driveVehicle(dt: number) {
     drive.throttle = 0;
     arrivalEl.hidden = false;
     arrivalCopyEl.textContent = `You reached the destination at ${arrivalSpeed} km/h.`;
+    hud.setRouteInfo(0, 0, 1);
+    document.querySelector<HTMLButtonElement>('#restart')?.focus();
   }
 }
 
-function currentStatus(): { text: string; tone: HudTone } {
+function currentStatus(navWrongWay = false, navOffRoute = false): { text: string; tone: HudTone } {
   if (statusOverride) return { text: statusOverride, tone: 'muted' };
   if (completed) return { text: 'DESTINATION REACHED', tone: 'accent' };
-  const kmh = Math.abs(drive.speed) * 3.6;
-  if (kmh < 1.5) return { text: 'STATIONARY', tone: 'muted' };
+  if (wrongWayOnRoad || navWrongWay) return { text: 'WRONG WAY', tone: 'warn' };
   if (drive.speed < -0.2) return { text: 'REVERSING', tone: 'warn' };
   if (!onRoad) return { text: 'OFF ROAD', tone: 'warn' };
+  if (refetchingRoute) return { text: 'REROUTING', tone: 'muted' };
+  if (navOffRoute) return { text: 'OFF ROUTE', tone: 'warn' };
+  if (routeIsFallback) return { text: 'ROUTE UNAVAILABLE', tone: 'warn' };
+  const kmh = Math.abs(drive.speed) * 3.6;
+  if (kmh < 1.5) return { text: 'STATIONARY', tone: 'muted' };
   return { text: 'NAVIGATING', tone: 'accent' };
 }
 
@@ -447,31 +591,68 @@ let minimapTimer = 1;
 let previousGear: number | undefined;
 
 function updateDriveHud(dt: number) {
-  const nav = navigation.update(position, drive.speed, dt);
+  const nav = navigation.update(position, drive.speed, dt, drive.heading);
   const drivetrain = computeDrivetrain(drive.speed, drive.throttle, previousGear);
   previousGear = /^[1-6]$/.test(drivetrain.gear) ? Number(drivetrain.gear) : undefined;
   hud.setSpeed(Math.abs(drive.speed) * 3.6, drivetrain.gear, drivetrain.rpm, drivetrain.rpmFraction, drivetrain.redline);
   hud.setNavigation(nav.hasRoute ? nav.maneuver : null);
 
-  if (nav.hasRoute) {
-    const progress = nav.totalDistance > 0 ? 1 - nav.remainingDistance / nav.totalDistance : 0;
+  if (completed) {
+    hud.setRouteInfo(0, 0, 1);
+  } else if (nav.hasRoute) {
+    // Journey progress is monotonic across re-plans: offset by distance
+    // already travelled when a new route replaces the old one.
+    const journeyTotal = Math.max(routeJourneyTotal, routeProgressOffset + nav.totalDistance);
+    const progress =
+      journeyTotal > 0
+        ? Math.min(1, (routeProgressOffset + nav.travelledDistance) / journeyTotal)
+        : 0;
     hud.setRouteInfo(nav.remainingDistance, nav.etaSeconds, progress);
-    if (nav.progressIndex >= lastRouteDisplayIndex + 2) {
+    if (nav.progressIndex !== lastRouteDisplayIndex) {
       lastRouteDisplayIndex = nav.progressIndex;
-      updateRouteDisplay();
+      updateRouteDisplay(nav.projectionPoint);
     }
-    // Re-plan the route when the vehicle leaves it.
-    if (nav.distanceToRoute > 40 && !refetchingRoute) {
+    // Re-plan only on sustained off-route, with cooldown/backoff, never
+    // behind the arrival overlay, and never in a fetch loop when the
+    // accepted route (or straight-line fallback) still leaves us >40 m
+    // away - that used to hammer OSRM every frame.
+    const nowMs = performance.now();
+    if (nav.distanceToRoute > 40 && !routeIsFallback) {
+      if (!offRouteSince) offRouteSince = nowMs;
+    } else {
+      offRouteSince = 0;
+    }
+    if (
+      offRouteSince &&
+      nowMs - offRouteSince > 1500 &&
+      nowMs >= nextReplanAt &&
+      !refetchingRoute &&
+      !completed
+    ) {
       refetchingRoute = true;
       const refetchId = ++routeRefetchId;
-      fetchRoute(position, DESTINATION).then((coords) => {
-        if (refetchId !== routeRefetchId) return; // superseded (e.g. restart)
-        routeCoords = coords;
-        navigation.setRoute(coords);
-        lastRouteDisplayIndex = 0;
-        updateRouteDisplay();
-        refetchingRoute = false;
-      });
+      const travelledBefore = routeProgressOffset + nav.travelledDistance;
+      fetchRoute(position, DESTINATION)
+        .then(({ coords, fallback }) => {
+          if (refetchId !== routeRefetchId || completed) return;
+          routeCoords = coords;
+          routeIsFallback = fallback;
+          routeProgressOffset = travelledBefore;
+          navigation.setRoute(coords);
+          routeJourneyTotal = Math.max(routeJourneyTotal, travelledBefore + navigation.getTotalDistance());
+          lastRouteDisplayIndex = 0;
+          updateRouteDisplay();
+          offRouteSince = 0;
+          nextReplanAt = performance.now() + replanBackoffMs;
+          replanBackoffMs = Math.min(60000, replanBackoffMs * 2);
+        })
+        .catch(() => {
+          nextReplanAt = performance.now() + replanBackoffMs;
+          replanBackoffMs = Math.min(60000, replanBackoffMs * 2);
+        })
+        .finally(() => {
+          if (refetchId === routeRefetchId) refetchingRoute = false;
+        });
     }
   } else {
     const distance = metersBetween(position, DESTINATION);
@@ -479,11 +660,12 @@ function updateDriveHud(dt: number) {
     hud.setRouteInfo(distance, distance / 8, 1 - distance / total);
   }
 
-  const status = currentStatus();
+  const status = currentStatus(nav.wrongWay, nav.hasRoute && nav.distanceToRoute > 40);
   hud.setStatus(status.text, status.tone);
 
   minimapTimer += dt;
-  if (drivingView && minimapTimer >= 0.05) {
+  // HUD (incl. minimaps) appears in BOTH 2D and 3D modes.
+  if (minimapTimer >= 0.05) {
     minimapTimer = 0;
     const mapData = {
       position,
@@ -507,6 +689,15 @@ function updateDriveHud(dt: number) {
  */
 function tick(dt: number) {
   if (running && !completed) driveVehicle(dt);
+  // Never strand the player on a loading screen: if tiles are slow or the
+  // tile CDN is unreachable, say so and let them drive anyway (off-road
+  // handling applies until road data arrives and snaps the car in).
+  if (!initialized && statusOverride && Math.abs(drive.speed) > 2) statusOverride = null;
+  if (!initialized && statusOverride && performance.now() - loadStartedAt > 9000) {
+    statusOverride = mapLoaded ? 'ROAD DATA STILL LOADING — YOU CAN DRIVE' : 'MAP TILES UNREACHABLE — CHECK CONNECTION, YOU CAN STILL DRIVE';
+  }
+  playerMarker.setLngLat([position.lng, position.lat]);
+  playerMarker.setRotation((drive.heading * 180) / Math.PI);
 
   // Task 5.2: keep 3D roads + physics segments current around the vehicle,
   // in either view and even after arrival (throttled; tiles change slowly).
@@ -518,16 +709,29 @@ function tick(dt: number) {
     // Chase camera auto-follows position + heading (Tasks 5.1, 7.7).
     cameraController.update(position, drive.heading, dt);
     cameraController.applyToMap(map);
-  } else if (
-    !lastFollowedPosition ||
-    Math.abs(position.lng - lastFollowedPosition.lng) > 1e-7 ||
-    Math.abs(position.lat - lastFollowedPosition.lat) > 1e-7
-  ) {
-    // Overhead auto-follow: recenter only while the vehicle actually moves,
-    // without touching the map's own zoom/pitch/bearing (Task 7.6). When
-    // stationary the player can pan/zoom the 2D map freely.
-    map.jumpTo({ center: [position.lng, position.lat] });
-    lastFollowedPosition = { ...position };
+  } else if (!userMapGesture) {
+    // Overhead auto-follow must not cancel the player's own pan/pinch/
+    // zoom: jumpTo() stops MapLibre handlers, so calling it every frame
+    // while driving killed every 2D gesture. Follow is suspended while
+    // a gesture is active and for a while after the player pans away
+    // (until the car drives near the viewed area again or mode toggles).
+    if (followSuspendedFrom && metersBetween(position, followSuspendedFrom) > 150) {
+      followSuspendedFrom = null;
+    }
+    if (!followSuspendedFrom) {
+      const center = map.getCenter();
+      const offset = metersBetween(center, position);
+      if (offset > 2) {
+        const blend = 1 - Math.exp(-4 * Math.max(dt, 1 / 240));
+        map.jumpTo({
+          center: [
+            center.lng + (position.lng - center.lng) * blend,
+            center.lat + (position.lat - center.lat) * blend,
+          ],
+        });
+      }
+      lastFollowedPosition = { ...position };
+    }
   }
 
   updateVehicleVisual(vehicle, {
@@ -544,13 +748,18 @@ function tick(dt: number) {
 
 let last = performance.now();
 function loop(now: number) {
+  // Schedule first: one throwing tick must not freeze the game forever.
+  requestAnimationFrame(loop);
   const rawDelta = (now - last) / 1000;
   last = now;
   perf.sample(rawDelta);
   sun.castShadow = perf.shadowsEnabled;
   const dt = Math.min(0.05, Math.max(0, rawDelta));
-  tick(dt);
-  requestAnimationFrame(loop);
+  try {
+    tick(dt);
+  } catch (error) {
+    console.error('Tick failed:', error);
+  }
 }
 
 window.addEventListener('keydown', (event) => {
@@ -558,17 +767,28 @@ window.addEventListener('keydown', (event) => {
   // (Ctrl+R reload, Ctrl+V paste, ...) double as game controls.
   const target = event.target as HTMLElement | null;
   if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
-  const key = event.key.toLowerCase();
-  if (key === 'arrowup' || key === 'arrowdown' || key === 'arrowleft' || key === 'arrowright' || key === ' ') {
-    event.preventDefault();
-  }
+  // Physical key positions (event.code) so WASD works on AZERTY etc.
+  const codeMap: Record<string, string> = {
+    KeyW: 'w', KeyA: 'a', KeyS: 's', KeyD: 'd', KeyR: 'r', KeyV: 'v',
+    ArrowUp: 'arrowup', ArrowDown: 'arrowdown',
+    ArrowLeft: 'arrowleft', ArrowRight: 'arrowright', Space: ' ',
+  };
+  const key = codeMap[event.code] ?? event.key.toLowerCase();
+  if (key.startsWith('arrow') || key === ' ') event.preventDefault();
   if (event.ctrlKey || event.metaKey || event.altKey) return;
   keys.add(key);
   if (event.repeat) return;
   if (key === 'r') reset();
   if (key === 'v') setDrivingView(!drivingView);
 });
-window.addEventListener('keyup', (event) => keys.delete(event.key.toLowerCase()));
+window.addEventListener('keyup', (event) => {
+  const codeMap: Record<string, string> = {
+    KeyW: 'w', KeyA: 'a', KeyS: 's', KeyD: 'd', KeyR: 'r', KeyV: 'v',
+    ArrowUp: 'arrowup', ArrowDown: 'arrowdown',
+    ArrowLeft: 'arrowleft', ArrowRight: 'arrowright', Space: ' ',
+  };
+  keys.delete(codeMap[event.code] ?? event.key.toLowerCase());
+});
 window.addEventListener('blur', () => keys.clear());
 // Blur after clicking so Space/Enter cannot re-trigger the button mid-drive.
 const restartEl = document.querySelector<HTMLButtonElement>('#restart')!;
@@ -589,7 +809,8 @@ map.getCanvas().addEventListener('wheel', (event) => {
     event.preventDefault();
   } else {
     event.preventDefault();
-    const next = Math.min(map.getMaxZoom(), Math.max(map.getMinZoom(), map.getZoom() - event.deltaY * 0.004));
+    const delta = event.deltaY * (event.deltaMode === 1 ? 33 : event.deltaMode === 2 ? 400 : 1);
+    const next = Math.min(map.getMaxZoom(), Math.max(map.getMinZoom(), map.getZoom() - delta * 0.004));
     savedMapZoom = next;
     map.jumpTo({ zoom: next });
   }
@@ -605,6 +826,19 @@ map.getCanvas().addEventListener('contextmenu', (event) => {
 map.on('zoomend', () => {
   if (!drivingView) savedMapZoom = map.getZoom();
 });
+for (const evt of ['dragstart', 'zoomstart', 'pitchstart', 'rotatestart'] as const) {
+  map.on(evt, (e) => {
+    if (!drivingView && e.originalEvent) userMapGesture = true;
+  });
+}
+for (const evt of ['dragend', 'zoomend', 'pitchend', 'rotateend'] as const) {
+  map.on(evt, () => {
+    userMapGesture = false;
+    if (!drivingView && metersBetween(map.getCenter(), position) > 120) {
+      followSuspendedFrom = { ...position };
+    }
+  });
+}
 
 map.on('resize', updateFieldOfView);
 map.on('style.load', () => {
@@ -612,42 +846,53 @@ map.on('style.load', () => {
 });
 
 map.on('load', () => {
-  // Create arrow icon for route
-  const arrowSvg = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-    <path d="M12 4L20 12L12 20L12 14L4 14L4 10L12 10L12 4Z" fill="white" stroke="#4A90E2" stroke-width="1.5"/>
-  </svg>`;
-  const arrowImg = new Image(24, 24);
-  arrowImg.onload = () => { if (!map.hasImage('arrow')) map.addImage('arrow', arrowImg); };
-  arrowImg.src = 'data:image/svg+xml;base64,' + btoa(arrowSvg);
-
-  // Enable 3D buildings
-  map.addLayer({
-    id: '3d-buildings',
-    source: 'openmaptiles',
-    'source-layer': 'building',
-    type: 'fill-extrusion',
-    minzoom: 14,
-    paint: {
-      'fill-extrusion-color': '#aaa',
-      'fill-extrusion-height': ['get', 'render_height'],
-      'fill-extrusion-base': ['get', 'render_min_height'],
-      'fill-extrusion-opacity': 0.85,
-    },
-  });
-
-  // Apply building height scaling for realistic proportions (Tasks 4.2, 4.3)
-  buildingScaler.adjustBuildingLayer(map);
+  mapLoaded = true;
+  // The Liberty style already ships a fill-extrusion building layer
+  // ('building-3d'); adding a second one double-extruded every building
+  // (z-fighting, buried labels, double cost). Only add ours if the style
+  // has none, and isolate each setup step so one failure cannot block
+  // route fetch / road-source detection below.
+  try {
+    const hasExtrusion = (map.getStyle()?.layers ?? []).some(
+      (layer) => layer.type === 'fill-extrusion',
+    );
+    if (!hasExtrusion && !map.getLayer('3d-buildings')) {
+      const buildingSource = Object.keys(map.getStyle()?.sources ?? {})[0] ?? 'openmaptiles';
+      map.addLayer({
+        id: '3d-buildings',
+        source: buildingSource,
+        'source-layer': 'building',
+        type: 'fill-extrusion',
+        minzoom: 14,
+        paint: {
+          'fill-extrusion-color': '#aaa',
+          'fill-extrusion-height': ['get', 'render_height'],
+          'fill-extrusion-base': ['get', 'render_min_height'],
+          'fill-extrusion-opacity': 0.85,
+        },
+      });
+    }
+    buildingScaler.adjustBuildingLayer(map);
+  } catch (error) {
+    console.warn('Building layer setup failed:', error);
+  }
 
   // Chase camera field of view (Task 5.3)
   updateFieldOfView();
 
-  // Fetch and display route
-  fetchRoute(START, DESTINATION).then((coords) => {
+  // Fetch and display route (generation-guarded: a restart during the
+  // fetch must not be overwritten by the stale initial route).
+  const initialRouteId = ++routeRefetchId;
+  fetchRoute(START, DESTINATION).then(({ coords, fallback }) => {
+    if (initialRouteId !== routeRefetchId) return;
     routeCoords = coords;
+    originalRouteCoords = coords;
+    routeIsFallback = fallback;
     navigation.setRoute(coords);
+    routeJourneyTotal = navigation.getTotalDistance();
     console.log(`Route loaded: ${coords.length} points`);
 
-    map.addSource('route', {
+    if (!map.getSource('route')) map.addSource('route', {
       type: 'geojson',
       data: {
         type: 'Feature',
@@ -656,41 +901,29 @@ map.on('load', () => {
       },
     });
 
-    // Animated route line with arrows
-    map.addLayer({
+    // Route: dark casing under a solid accent line. (The old dashed line +
+    // symbol-arrow layer threw MapLibre bucket errors and read as noise.)
+    if (!map.getLayer('route-casing')) map.addLayer({
+      id: 'route-casing',
+      type: 'line',
+      source: 'route',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': 'rgba(8,10,16,0.85)', 'line-width': 9, 'line-opacity': 0.9 },
+    });
+    if (!map.getLayer('route-line')) map.addLayer({
       id: 'route-line',
       type: 'line',
       source: 'route',
-      paint: {
-        'line-color': '#4A90E2',
-        'line-width': 5,
-        'line-opacity': 0.9,
-        'line-dasharray': [0.5, 1.5],
-      },
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#ff2d78', 'line-width': 5, 'line-opacity': 0.95 },
     });
+  }).catch((error) => console.warn('Initial route failed:', error));
 
-    // Add directional arrows
-    map.addLayer({
-      id: 'route-arrows',
-      type: 'symbol',
-      source: 'route',
-      layout: {
-        'symbol-placement': 'line',
-        'symbol-spacing': 50,
-        'icon-image': 'arrow',
-        'icon-size': 0.5,
-        'icon-rotate': 90,
-        'icon-rotation-alignment': 'map',
-        'icon-allow-overlap': true,
-        'icon-ignore-placement': true,
-      },
-      paint: {
-        'icon-opacity': 0.8,
-      },
-    });
-  });
-
-  map.addLayer(roadLayer);
+  try {
+    if (!map.getLayer('player-car')) map.addLayer(roadLayer);
+  } catch (error) {
+    console.warn('Road/car layer failed:', error);
+  }
   const roadLayerStyle = map.getStyle().layers.find(
     (layer) => 'source-layer' in layer && layer['source-layer'] === 'transportation' && 'source' in layer,
   );
@@ -698,18 +931,18 @@ map.on('load', () => {
     roadSource = roadLayerStyle.source;
     roadManager.setRoadSource(roadSource);
   }
-  statusOverride = 'LOADING ROAD DATA…';
+  if (!initialized) statusOverride = 'LOADING ROAD DATA…';
+  syncModeLayers();
+  refreshRoads();
 });
 
-map.on('idle', () => {
-  if (initialized || !roadSource) return;
-  refreshRoads();
-  if (!roads.length) return;
-  initialized = true;
-  running = true;
-  statusOverride = null;
-  reset();
-  if (drivingView) applyCurrentView();
+// NOTE: initialization must not wait for MapLibre 'idle' - the render loop
+// calls triggerRepaint() every frame, so idle may never fire in drive mode
+// and the car would stay locked on the loading screen. Road data is picked
+// up by refreshRoads() in tick() as soon as tiles land.
+map.on('error', (event) => {
+  console.warn('Map error:', event.error?.message ?? event);
+  if (!mapLoaded) statusOverride = 'MAP TILES UNREACHABLE — CHECK CONNECTION, YOU CAN STILL DRIVE';
 });
 
 syncMapInteractions();

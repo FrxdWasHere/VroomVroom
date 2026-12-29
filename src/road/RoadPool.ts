@@ -101,10 +101,17 @@ export class PooledMesh {
     this.uvArray.set(data.uvs.subarray(0, vertexCount * 2));
     this.colorArray.set(data.colors.subarray(0, vertexCount * 3));
 
-    this.positionAttribute.needsUpdate = true;
-    this.normalAttribute.needsUpdate = true;
-    this.uvAttribute.needsUpdate = true;
-    this.colorAttribute.needsUpdate = true;
+    // Upload only the used range, not the whole capacity buffer.
+    for (const [attribute, itemSize] of [
+      [this.positionAttribute, 3],
+      [this.normalAttribute, 3],
+      [this.uvAttribute, 2],
+      [this.colorAttribute, 3],
+    ] as const) {
+      attribute.clearUpdateRanges();
+      attribute.addUpdateRange(0, vertexCount * itemSize);
+      attribute.needsUpdate = true;
+    }
 
     // Keep a correct bounding sphere for raycasting / any consumer that
     // enables Three.js frustum culling (the manager culls manually).

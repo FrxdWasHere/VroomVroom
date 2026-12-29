@@ -13,6 +13,9 @@ game needs an internet connection while playing.
 Do not open `index.html` directly from File Explorer: the TypeScript module
 and map assets need a local web server.
 
+Requires Node.js ^20.19 or >=22.12 (22 LTS recommended; Vite 7 will not
+run on older Node).
+
 ```powershell
 npm install
 npm run dev
@@ -34,9 +37,12 @@ dependencies if needed and starts the dev server.
 | **V** or the **2D MAP / 3D DRIVE** button | Toggle between chase camera and overhead 2D map |
 | **R** (or **Drive again** after arriving) | Restart the run |
 
-In the overhead 2D map you also get the map's own controls: drag to pan
-(while stationary — the map recenters on the car as it moves), scroll,
-pinch, double-click, or the **+ / −** buttons to zoom. The 2D map remembers
+In the overhead 2D map you also get the map's own controls: drag to pan,
+scroll, pinch, double-click, or the **+ / −** buttons to zoom. Panning
+suspends auto-follow until the car drives back near the viewed area (or you
+toggle modes); your gestures are never cancelled by the follow camera.
+The full racing HUD — cluster, minimap, side previews, maneuver banner,
+route card and status — stays visible in both 2D and 3D modes. The 2D map remembers
 its zoom across mode switches; the 3D chase framing is fixed (11 m behind,
 3.6 m high, 14 m look-ahead) and no mouse drag, right-drag orbit, wheel, or
 pinch can change it — only the car's position and heading move the camera.
@@ -58,8 +64,12 @@ There are no touch driving controls; a keyboard is required to drive.
 - **Navigation**: OSRM route line with direction arrows, destination marker,
   turn-by-turn banner, remaining distance and ETA, route progress bar, and
   automatic re-routing if you leave the route.
-- **Racing HUD**: speedometer, gear and RPM tachometer, minimap, and driving
-  status (navigating / off road / reversing / destination reached).
+- **Racing HUD in both modes**: speedometer, gear and RPM tachometer with
+  shift lights, minimap plus turn/route previews, maneuver banner, route
+  card, and driving status (navigating / off road / off route / wrong way /
+  reversing / rerouting / destination reached). Flat black panels, white
+  tabular numerals, one lime accent — readable over the light 2D map and
+  the dark 3D city alike.
 - **Adaptive performance**: frame-time monitoring that steps down road render
   distance and shadows if FPS drops, so the game stays playable on weaker
   hardware.
@@ -71,6 +81,10 @@ npm run build    # type-check + production build into dist/
 npm run preview  # serve the production build locally
 npm test         # unit tests (Vitest)
 ```
+
+The build uses a relative base (`./`), so `dist/` can be deployed from a
+subpath (e.g. a GitHub Pages project site) as well as a domain root. It
+still needs internet at runtime for map tiles and OSRM routing.
 
 ## Repository hygiene
 

@@ -204,16 +204,16 @@ describe('RoadManager.refresh (Requirements 4.1, 4.8)', () => {
     expect(geojson.manager.getActiveSegmentCount()).toBe(1);
   });
 
-  it('hides everything when the source is missing', () => {
+  it('keeps the last good roads when the source transiently goes missing', () => {
     const road = feature([{ x: 0, z: -50 }, { x: 0, z: 50 }]);
     const { manager, state } = managerWith([road]);
     manager.refresh(ORIGIN, 500);
     expect(manager.getActiveSegmentCount()).toBe(1);
     state.source = undefined;
-    const physics = manager.refresh(ORIGIN, 500);
-    expect(manager.getActiveSegmentCount()).toBe(0);
-    expect(physics).toHaveLength(0);
-    expect(visibleMeshes(manager).every((mesh) => !mesh.visible)).toBe(true);
+    // Move so the stationary-refresh cache does not mask the source check.
+    const physics = manager.refresh(converter.toLngLat({ x: 30, z: 0 }), 500);
+    expect(manager.getActiveSegmentCount()).toBe(1);
+    expect(physics.length).toBeGreaterThan(0);
   });
 });
 
@@ -230,7 +230,7 @@ describe('RoadManager pooling, caching and dynamic update (3.5, 4.8)', () => {
     expect(visibleMeshes(manager)[0]).toBe(surface);
     expect(surface.geometry.getAttribute('position')).toBe(attribute);
     expect(manager.getPooledSlotCount()).toBe(pooled);
-    expect(manager.getRefreshCount()).toBe(2);
+    expect(manager.getRefreshCount()).toBe(1); // stationary refresh served from cache
   });
 
   it('offsets the group instead of regenerating when the vehicle moves a little', () => {
@@ -261,11 +261,13 @@ describe('RoadManager pooling, caching and dynamic update (3.5, 4.8)', () => {
     manager.refresh(moved, 500);
     expect(manager.getActiveSegmentCount()).toBe(1);
     expect(manager.getPooledSlotCount()).toBe(pooledAfterFirst);
-    // Recentered at the new position: the eastern road is now ~20m east
-    // in geometry space (the western road would be ~1020m west).
+    // No recenter until 2 km (avoids full regeneration hitch): geometry
+    // stays in the original frame and the group offset shifts it to
+    // ~20m east of the vehicle in render space.
     const surface = visibleMeshes(manager).find((mesh) => mesh.visible)!;
-    expect(meshCenterX(surface)).toBeGreaterThan(0);
-    expect(meshCenterX(surface)).toBeLessThan(100);
+    const renderCenterX = meshCenterX(surface) + manager.getGroup().position.x;
+    expect(renderCenterX).toBeGreaterThan(0);
+    expect(renderCenterX).toBeLessThan(100);
   });
 
   it('pool stays bounded under complete churn', () => {

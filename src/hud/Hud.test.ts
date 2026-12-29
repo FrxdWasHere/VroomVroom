@@ -53,7 +53,8 @@ describe('shiftLightCount', () => {
     expect(shiftLightCount(0, false)).toBe(0);
     expect(shiftLightCount(0.54, false)).toBe(0);
     expect(shiftLightCount(0.55, false)).toBe(1);
-    expect(shiftLightCount(0.85, false)).toBe(3);
+    expect(shiftLightCount(0.85, false)).toBe(4); // 4th light reachable below redline fraction 0.90
+    expect(shiftLightCount(0.9, false)).toBe(5);
     expect(shiftLightCount(0.99, false)).toBe(5);
   });
 

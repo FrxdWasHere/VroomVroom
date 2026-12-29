@@ -40,6 +40,12 @@ export interface NavigationState {
   distanceToRoute: number;
   etaSeconds: number;
   maneuver: Maneuver | null;
+  /** True when heading opposes the route direction at the projection. */
+  wrongWay: boolean;
+  /** Interpolated point on the route (draw remaining route from here). */
+  projectionPoint: GeoPoint | null;
+  /** Cumulative meters travelled along the route. */
+  travelledDistance: number;
 }
 
 /** Minimum turn angle (degrees) that counts as a maneuver. */
@@ -76,6 +82,9 @@ const NO_ROUTE: NavigationState = {
   distanceToRoute: 0,
   etaSeconds: 0,
   maneuver: null,
+  wrongWay: false,
+  projectionPoint: null,
+  travelledDistance: 0,
 };
 
 export class RouteNavigation {
@@ -123,7 +132,7 @@ export class RouteNavigation {
     return this.cumulative.length ? this.cumulative[this.cumulative.length - 1] : 0;
   }
 
-  update(position: GeoPoint, speed: number, dt: number): NavigationState {
+  update(position: GeoPoint, speed: number, dt: number, heading?: number): NavigationState {
     const total = this.getTotalDistance();
     if (this.coords.length < 2 || total <= 0 || !Number.isFinite(position.lat) || !Number.isFinite(position.lng)) {
       return { ...NO_ROUTE };
@@ -137,7 +146,8 @@ export class RouteNavigation {
     // ETA: pace is the current speed with an urban floor so a stopped car
     // still gets a finite estimate; the value is smoothed frame-rate
     // independently and snaps to zero on arrival.
-    const safeSpeed = Number.isFinite(speed) ? Math.abs(speed) : 0;
+    // Reverse speed never counts as progress toward the destination.
+    const safeSpeed = Number.isFinite(speed) ? Math.max(0, speed) : 0;
     const safeDt = Number.isFinite(dt) ? Math.min(1, Math.max(0, dt)) : 0;
     const targetEta = remainingDistance / Math.max(safeSpeed, ETA_MIN_SPEED);
     if (!this.etaInitialized || remainingDistance < 5) {
@@ -147,6 +157,14 @@ export class RouteNavigation {
       this.etaSeconds += (targetEta - this.etaSeconds) * (1 - Math.exp(-safeDt * 2));
     }
 
+    const segA = this.coords[projection.segmentIndex];
+    const segB = this.coords[Math.min(this.coords.length - 1, projection.segmentIndex + 1)];
+    const routeBearing = segA && segB ? bearingTo(segA, segB) : 0;
+    const wrongWay =
+      heading !== undefined &&
+      Number.isFinite(heading) &&
+      Math.abs(wrapAngle(heading - routeBearing)) > (2 * Math.PI) / 3 &&
+      remainingDistance > 20;
     return {
       hasRoute: true,
       progressIndex: this.progressIndex,
@@ -154,7 +172,12 @@ export class RouteNavigation {
       totalDistance: total,
       distanceToRoute: projection.distance,
       etaSeconds: this.etaSeconds,
-      maneuver: this.nextManeuver(projection.travelled, remainingDistance),
+      maneuver: wrongWay
+        ? { direction: 'uturn', distance: 0 }
+        : this.nextManeuver(projection.travelled, remainingDistance),
+      wrongWay,
+      projectionPoint: projection.point,
+      travelledDistance: projection.travelled,
     };
   }
 
@@ -169,6 +192,7 @@ export class RouteNavigation {
     segmentIndex: number;
     travelled: number;
     distance: number;
+    point: GeoPoint;
   } {
     const total = this.getTotalDistance();
     const latScale = METERS_PER_DEGREE_LAT * Math.cos((position.lat * Math.PI) / 180);
@@ -178,6 +202,7 @@ export class RouteNavigation {
     const firstSegment = Math.max(0, this.progressIndex - 1);
     const lastSegment = Math.min(this.coords.length - 2, this.progressIndex + PROGRESS_WINDOW);
     let bestSegment = firstSegment;
+    let bestT = 0;
     let bestTravelled = this.cumulative[firstSegment] ?? 0;
     let bestDistance = Infinity;
     let bestScore = Infinity;
@@ -201,15 +226,22 @@ export class RouteNavigation {
       if (score < bestScore) {
         bestScore = score;
         bestSegment = i;
+        bestT = t;
         bestTravelled = travelled;
         bestDistance = distance;
       }
     }
 
+    const a = this.coords[bestSegment] ?? position;
+    const b = this.coords[Math.min(this.coords.length - 1, bestSegment + 1)] ?? a;
     return {
       segmentIndex: bestSegment,
       travelled: Math.max(0, Math.min(total, bestTravelled)),
       distance: Number.isFinite(bestDistance) ? bestDistance : 0,
+      point: {
+        lng: a.lng + (b.lng - a.lng) * bestT,
+        lat: a.lat + (b.lat - a.lat) * bestT,
+      },
     };
   }
 
