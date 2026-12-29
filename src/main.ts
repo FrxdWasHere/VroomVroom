@@ -16,7 +16,7 @@ import { MinimapRenderer } from './hud/Minimap';
 
 type Point = GeoPoint;
 
-const START: Point = { lng: -73.9857, lat: 40.7484 };
+const START: Point = { lng: -73.9849, lat: 40.7480 }; // on 5th Ave (not inside the Empire State Building)
 const DESTINATION: Point = { lng: -73.9788, lat: 40.7527 };
 const WORLD_SCALE = 111_320;
 /** Chase-camera horizontal FOV in degrees (Requirement 5.2: keep within 60-75). */
@@ -30,7 +30,7 @@ const MAP_MODE_ZOOM = 16.3;
 
 const map = new maplibregl.Map({
   container: 'map',
-  style: 'https://tiles.openfreemap.org/styles/liberty',
+  style: 'https://tiles.openfreemap.org/styles/liberty', // replaced by pruned style below
   center: [START.lng, START.lat],
   zoom: 20,
   pitch: 82, // low chase POV; MapLibre pitch 0 would be top-down
@@ -56,6 +56,27 @@ const map = new maplibregl.Map({
   scrollZoom: false,
 });
 map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
+
+// Prune the Liberty style before it renders: POI/airport/water labels and
+// one-way arrows are the expensive, cluttering symbol layers (and their
+// missing sprite icons spam errors). Road + place names stay for 2D mode.
+// If the fetch fails the plain style URL above still loads.
+fetch('https://tiles.openfreemap.org/styles/liberty')
+  .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+  .then((style) => {
+    style.layers = style.layers.filter((layer: { id: string }) =>
+      !/^(poi_|airport|waterway_line_label|water_name|road_one_way)/.test(layer.id));
+    for (const layer of style.layers) {
+      if (layer.id === 'building-3d') {
+        layer.paint = { ...layer.paint, 'fill-extrusion-color': '#dde2e8', 'fill-extrusion-opacity': 0.96 };
+      }
+      if (layer.id === 'background') {
+        layer.paint = { ...layer.paint, 'background-color': '#dfe3e6' };
+      }
+    }
+    map.setStyle(style);
+  })
+  .catch(() => { /* keep the URL style */ });
 
 const destinationMarker = document.createElement('div');
 destinationMarker.className = 'destination-marker';
@@ -228,18 +249,18 @@ function refreshRoads() {
     if (!initialized) {
       initialized = true;
       statusOverride = null;
-      // First road data: settle the car onto its lane if it has not
-      // already driven away while the city was loading.
-      if (!snappedToRoadOnce && Math.abs(drive.speed) < 1 && metersBetween(position, START) < 60) {
+    }
+    // Settle the car onto its lane once road data exists (retry each
+    // refresh: the first tiles may not include the start street yet).
+    if (!snappedToRoadOnce && Math.abs(drive.speed) < 1 && metersBetween(position, START) < 60) {
+      const snapped = snapToRoad(position);
+      if (snapped && snapped.distance < 100) {
         snappedToRoadOnce = true;
-        const snapped = snapToRoad(position);
-        if (snapped && snapped.distance < 100) {
-          position = snapped.point;
-          drive.heading = snapped.angle;
-          onRoad = true;
-          cameraController.reset(position, drive.heading);
-          applyCurrentView();
-        }
+        position = snapped.point;
+        drive.heading = snapped.angle;
+        onRoad = true;
+        cameraController.reset(position, drive.heading);
+        applyCurrentView();
       }
     }
   }
@@ -403,6 +424,7 @@ function reset() {
   previousGear = undefined;
   completed = false;
   onRoad = false;
+  snappedToRoadOnce = false;
   wrongWayOnRoad = false;
   arrivalEl.hidden = true;
 
@@ -448,6 +470,7 @@ function reset() {
  */
 function syncModeLayers() {
   playerMarkerEl.style.display = drivingView ? 'none' : 'block';
+  destinationMarker.style.display = drivingView ? 'none' : 'block';
   roadManager.getGroup().visible = drivingView;
   if (map.getLayer('3d-buildings')) {
     map.setLayoutProperty('3d-buildings', 'visibility', drivingView ? 'visible' : 'none');
@@ -841,12 +864,25 @@ for (const evt of ['dragend', 'zoomend', 'pitchend', 'rotateend'] as const) {
 }
 
 map.on('resize', updateFieldOfView);
+let routeFetchStarted = false;
 map.on('style.load', () => {
   buildingScaler.adjustBuildingLayer(map);
-});
-
-map.on('load', () => {
+  // Setup hangs off style.load, NOT load: 'load' waits for a visually
+  // complete render, which at pitch 82 with a repaint every frame may
+  // never arrive - that left the car, roads and route unadded forever.
+  // Runs again after the pruned style replaces the URL style (setStyle
+  // wipes custom layers/sources); every add below is idempotent.
   mapLoaded = true;
+  try {
+    map.setSky({
+      'sky-color': '#8fb8dd',
+      'horizon-color': '#e8eef2',
+      'fog-color': '#dfe6ea',
+      'sky-horizon-blend': 0.6,
+      'horizon-fog-blend': 0.6,
+      'fog-ground-blend': 0.4,
+    });
+  } catch { /* sky is cosmetic */ }
   // The Liberty style already ships a fill-extrusion building layer
   // ('building-3d'); adding a second one double-extruded every building
   // (z-fighting, buried labels, double cost). Only add ours if the style
@@ -882,6 +918,17 @@ map.on('load', () => {
 
   // Fetch and display route (generation-guarded: a restart during the
   // fetch must not be overwritten by the stale initial route).
+  if (routeCoords.length && !map.getSource('route')) {
+    map.addSource('route', { type: 'geojson', data: { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: routeCoords } } });
+    map.addLayer({ id: 'route-casing', type: 'line', source: 'route', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': 'rgba(8,10,16,0.85)', 'line-width': 9, 'line-opacity': 0.9 } });
+    map.addLayer({ id: 'route-line', type: 'line', source: 'route', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#ff2d78', 'line-width': 5, 'line-opacity': 0.95 } });
+    updateRouteDisplay();
+  }
+  if (routeFetchStarted) {
+    // Still need car/road layers + road source on the new style: fall
+    // through to the shared tail below by skipping only the fetch.
+  } else {
+  routeFetchStarted = true;
   const initialRouteId = ++routeRefetchId;
   fetchRoute(START, DESTINATION).then(({ coords, fallback }) => {
     if (initialRouteId !== routeRefetchId) return;
@@ -918,6 +965,7 @@ map.on('load', () => {
       paint: { 'line-color': '#ff2d78', 'line-width': 5, 'line-opacity': 0.95 },
     });
   }).catch((error) => console.warn('Initial route failed:', error));
+  }
 
   try {
     if (!map.getLayer('player-car')) map.addLayer(roadLayer);

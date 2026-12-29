@@ -12,9 +12,9 @@
   color: #f2f8ff;
   background: #07111f;
   font-synthesis: none;
-  --accent: #d8ff4f;
-  --accent-dim: rgba(216, 255, 79, 0.35);
-  --accent-ink: #16240a;
+  --accent: #ff2d78;
+  --accent-dim: rgba(255, 45, 120, 0.35);
+  --accent-ink: #ffffff;
   --panel: rgba(8, 12, 16, 0.88);
   --panel-solid: rgba(8, 12, 16, 0.95);
   --panel-line: rgba(255, 255, 255, 0.14);
@@ -135,9 +135,10 @@ html, body, #app, #map { width: 100%; height: 100%; margin: 0; overflow: hidden;
 kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; padding: 0 7px; border: 1px solid rgba(255, 255, 255, 0.24); border-bottom-width: 2px; border-radius: 6px; color: #fff; background: var(--panel-solid); font: inherit; font-size: 10px; font-weight: 750; box-shadow: 0 2px 5px rgba(0, 0, 0, 0.35); }
 
 /* Map overlays */
-.destination-marker { pointer-events: none; width: 24px; height: 24px; border: 3px solid var(--accent); border-radius: 50%; background: rgba(216, 255, 79, 0.2); box-shadow: 0 0 0 8px rgba(216, 255, 79, 0.15), 0 0 28px rgba(216, 255, 79, 0.65); animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
+.destination-marker { pointer-events: none; width: 24px; height: 24px; border: 3px solid var(--accent); border-radius: 50%; background: rgba(255, 45, 120, 0.2); box-shadow: 0 0 0 8px rgba(255, 45, 120, 0.15), 0 0 28px rgba(255, 45, 120, 0.65); animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
+/* pulse must not animate transform: MapLibre positions markers with it */
 .destination-marker span { display: block; width: 8px; height: 8px; margin: 5px; border-radius: 50%; background: var(--accent); }
-@keyframes pulse { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.06); opacity: 0.9; } }
+@keyframes pulse { 0%, 100% { box-shadow: 0 0 0 6px rgba(255,45,120,.18), 0 0 22px rgba(255,45,120,.55); } 50% { box-shadow: 0 0 0 12px rgba(255,45,120,.08), 0 0 34px rgba(255,45,120,.8); } }
 
 /* Arrival */
 .arrival { position: absolute; z-index: 5; inset: 0; display: grid; place-content: center; padding: 24px; text-align: center; background: rgba(3, 9, 17, 0.68); backdrop-filter: blur(8px); }
@@ -235,4 +236,31 @@ kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; 
 @media (prefers-reduced-motion: reduce) {
   .destination-marker, .shift-lights.flashing span.on { animation: none; }
   .progress span, .mode-toggle, #restart, .nav-banner, .tacho, .status { transition: none; }
+}
+
+/* ---- Forza layout pass: minimap bottom-left, route top-left, speed
+   bottom-right, centre clear. Same HUD in 2D and 3D. ---- */
+.minimap-panel { top: auto; right: auto; left: var(--edge-left); bottom: var(--edge-bottom); width: 196px; height: 196px; }
+.mission-card { top: calc(var(--edge-top) + 48px); bottom: auto; width: min(264px, calc(100vw - 48px)); padding: 11px 15px 12px; }
+.mode-map .mission-card { top: calc(var(--edge-top) + 48px); }
+.side-maps { top: calc(var(--edge-top) + 54px); width: 168px; }
+.side-map { height: 104px; }
+.nav-banner { min-width: 0; padding: 8px 18px 9px 8px; border-radius: 12px; }
+.nav-icon { width: 40px; height: 40px; }
+.nav-distance { font-size: 16px; font-weight: 850; }
+.nav-instruction { font-size: 15px; }
+.cluster { gap: 0; }
+.gear-box { width: 58px; height: 72px; margin: 0 0 14px -18px; z-index: 1; border-radius: 12px; }
+.gear-value { font-size: 34px; }
+.status { bottom: calc(var(--edge-bottom) + 2px); }
+.controls { bottom: calc(var(--edge-bottom) + 40px); }
+.maplibregl-ctrl-bottom-right { bottom: calc(var(--edge-bottom) + 214px); }
+.player-marker { width: 30px; height: 30px; filter: drop-shadow(0 2px 6px rgba(0,0,0,.5)); }
+.player-marker svg { width: 100%; height: 100%; fill: #fff; stroke: #11161d; stroke-width: 1.6; stroke-linejoin: round; }
+@media (max-height: 840px) { .side-maps { display: none; } }
+@media (max-width: 900px) {
+  .minimap-panel { width: 132px; height: 132px; }
+  .mission-card { width: min(196px, 52vw); }
+  .nav-banner { left: 50%; transform: translateX(-50%); top: calc(var(--edge-top) + 48px); max-width: calc(100vw - 32px); }
+  .status { bottom: calc(var(--edge-bottom) + 140px); }
 }
