@@ -8,7 +8,7 @@ import { RoadManager } from './road/RoadManager';
 import { ROAD_THICKNESS } from './road/RoadGeometryGenerator';
 import { PerformanceMonitor } from './utils/PerformanceMonitor';
 import { metersBetween, movePoint, type GeoPoint } from './utils/CoordinateConverter';
-import { createDriveState, stepDrive, computeDrivetrain } from './vehicle/DriveModel';
+import { createDriveState, stepDrive, computeDrivetrain, rightLaneOffsetMeters, alignHeadingToRoad } from './vehicle/DriveModel';
 import { createVehicle, updateVehicleVisual } from './vehicle/VehicleModel';
 import { RouteNavigation } from './navigation/RouteNavigation';
 import { Hud, type HudTone } from './hud/Hud';
@@ -19,9 +19,13 @@ type Point = GeoPoint;
 const START: Point = { lng: -73.9857, lat: 40.7484 };
 const DESTINATION: Point = { lng: -73.9788, lat: 40.7527 };
 const WORLD_SCALE = 111_320;
+/** Chase-camera horizontal FOV in degrees (Requirement 5.2: keep within 60-75). */
 const CHASE_HORIZONTAL_FOV = 68;
-/** Distance from the road centerline to the center of the right lane. */
-const LANE_OFFSET = 1.65;
+/** MapLibre's default vertical FOV, restored for the overhead 2D map. */
+const MAP_VERTICAL_FOV = 36.87;
+/** Default chase-camera distance in meters (also restored on restart). */
+const DEFAULT_DRIVE_ZOOM = 25;
+/** Zoom the overhead 2D map starts at; afterwards it keeps its own zoom. */
 const MAP_MODE_ZOOM = 16.3;
 
 const map = new maplibregl.Map({
@@ -33,10 +37,14 @@ const map = new maplibregl.Map({
   bearing: 0,
   attributionControl: false,
   dragRotate: false,
+  // Task 7.7: the map's own keyboard handler stays off so A/D (and the arrow
+  // keys) only steer the vehicle; the camera follows the vehicle heading.
   keyboard: false,
   maxZoom: 24,
   minZoom: 10,
   maxPitch: 60,
+  // Wheel zoom is handled manually below: chase distance in drive mode,
+  // map zoom in overhead mode.
   scrollZoom: false,
 });
 map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
@@ -86,10 +94,15 @@ let position = { ...START };
 let running = false;
 let completed = false;
 let drivingView = true;
-let savedDriveZoom = 25;
+/** Chase distance remembered while in overhead mode (Task 7.6). */
+let savedDriveZoom = DEFAULT_DRIVE_ZOOM;
+/** Overhead map zoom remembered while in drive mode (Task 7.6). */
+let savedMapZoom = MAP_MODE_ZOOM;
+/** Last vehicle position the overhead map auto-followed to. */
+let lastFollowedPosition: Point | null = null;
 let statusOverride: string | null = 'LOADING THE CITY…';
 const keys = new Set<string>();
-type RoadSegment = { a: Point; b: Point };
+type RoadSegment = { a: Point; b: Point; width?: number; lanes?: number };
 let roads: RoadSegment[] = [];
 let lastRoadRefresh = 0;
 let roadSource: string | undefined;
@@ -97,6 +110,8 @@ let onRoad = false;
 let routeCoords: [number, number][] = [];
 let lastRouteDisplayIndex = 0;
 let refetchingRoute = false;
+/** Incremented to invalidate an in-flight route re-plan (e.g. after restart). */
+let routeRefetchId = 0;
 let initialized = false;
 
 const arrivalEl = document.querySelector<HTMLElement>('#arrival')!;
@@ -147,10 +162,10 @@ function refreshRoads() {
  * The returned angle is the road direction, biased to match `direction`.
  */
 function snapToRoad(point: Point, direction?: number): { point: Point; angle: number; distance: number } | undefined {
-  let best: { point: Point; angle: number; distance: number } | undefined;
+  let best: { point: Point; angle: number; distance: number; width?: number; lanes?: number } | undefined;
   let bestScore = Infinity;
   const scaleX = WORLD_SCALE * Math.cos(point.lat * Math.PI / 180);
-  for (const { a, b } of roads) {
+  for (const { a, b, width, lanes } of roads) {
     const ax = (a.lng - point.lng) * scaleX, ay = (a.lat - point.lat) * WORLD_SCALE;
     const dx = (b.lng - a.lng) * scaleX, dy = (b.lat - a.lat) * WORLD_SCALE;
     const lengthSq = dx * dx + dy * dy;
@@ -166,12 +181,14 @@ function snapToRoad(point: Point, direction?: number): { point: Point; angle: nu
         point: { lng: a.lng + t * (b.lng - a.lng), lat: a.lat + t * (b.lat - a.lat) },
         angle,
         distance,
+        width,
+        lanes,
       };
     }
   }
   if (!best) return undefined;
   // Drive on the right-hand lane.
-  best.point = movePoint(best.point, best.angle + Math.PI / 2, LANE_OFFSET);
+  best.point = movePoint(best.point, best.angle + Math.PI / 2, rightLaneOffsetMeters(best.width ?? 0, best.lanes));
   return best;
 }
 
@@ -219,18 +236,56 @@ const roadLayer: CustomLayerInterface = {
   onRemove() { renderer?.dispose(); renderer = undefined; },
 };
 
+/**
+ * Task 5.3 / Requirement 5.2: the chase camera keeps a 60-75 degree
+ * horizontal FOV at any aspect ratio. The overhead map instead uses
+ * MapLibre's default vertical FOV so its zoom behaves like a normal map.
+ */
 function updateFieldOfView() {
+  if (!drivingView) {
+    map.setVerticalFieldOfView(MAP_VERTICAL_FOV);
+    return;
+  }
   const canvas = map.getCanvas();
   const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
-  map.setVerticalFieldOfView(horizontalToVerticalFov(CHASE_HORIZONTAL_FOV, aspect));
+  const horizontalFov = Math.min(75, Math.max(60, CHASE_HORIZONTAL_FOV));
+  map.setVerticalFieldOfView(horizontalToVerticalFov(horizontalFov, aspect));
+}
+
+/**
+ * Map gestures must never fight the auto-following camera (Task 7.7).
+ * In drive mode every map gesture is off; in overhead mode pan, pinch and
+ * double-click zoom are the map's own controls (Task 7.6), while the map
+ * still recenters on the vehicle as it moves. Keyboard stays off in both.
+ */
+function syncMapInteractions() {
+  map.keyboard.disable();
+  map.scrollZoom.disable();
+  map.dragRotate.disable();
+  map.touchPitch.disable();
+  if (drivingView) {
+    map.dragPan.disable();
+    map.boxZoom.disable();
+    map.doubleClickZoom.disable();
+    map.touchZoomRotate.disable();
+  } else {
+    map.dragPan.enable();
+    map.boxZoom.enable();
+    map.doubleClickZoom.enable();
+    map.touchZoomRotate.enable();
+    // Overhead stays north-up: pinch may zoom, never rotate.
+    map.touchZoomRotate.disableRotation();
+  }
 }
 
 function applyCurrentView() {
+  updateFieldOfView();
   if (drivingView) {
     cameraController.update(position, drive.heading, 0);
     cameraController.applyToMap(map);
   } else {
-    map.jumpTo({ center: [position.lng, position.lat], zoom: MAP_MODE_ZOOM, pitch: 0, bearing: 0 });
+    map.jumpTo({ center: [position.lng, position.lat], zoom: savedMapZoom, pitch: 0, bearing: 0 });
+    lastFollowedPosition = { ...position };
   }
 }
 
@@ -250,9 +305,15 @@ function reset() {
     drive.heading = snapped.angle;
     onRoad = true;
   }
-  savedDriveZoom = 25;
+  // Restart resets the chase distance, but the overhead map keeps the zoom
+  // the player chose for it (Task 7.6).
+  if (!drivingView) savedMapZoom = map.getZoom();
+  savedDriveZoom = DEFAULT_DRIVE_ZOOM;
   zoomManager.setZoom(savedDriveZoom);
   cameraController.reset(position, drive.heading);
+  // A route re-plan started before the restart must not land afterwards.
+  routeRefetchId++;
+  refetchingRoute = false;
 
   if (routeCoords.length) {
     navigation.setRoute(routeCoords);
@@ -260,24 +321,34 @@ function reset() {
     updateRouteDisplay();
   }
   if (running) statusOverride = null;
-  if (drivingView) applyCurrentView();
-  else map.jumpTo({ center: [position.lng, position.lat], zoom: MAP_MODE_ZOOM, pitch: 0, bearing: 0 });
+  applyCurrentView();
   updateDriveHud(0.05);
 }
 
+/**
+ * Task 5.4 / 7.6: toggle between the chase camera and the overhead 2D map
+ * (V key or the on-screen button). Each mode keeps its own zoom: the chase
+ * distance and the map zoom are saved on exit and restored on entry.
+ * Route line, destination marker, HUD and driving controls are untouched.
+ */
 function setDrivingView(enabled: boolean) {
-  drivingView = enabled;
+  if (enabled === drivingView) return;
   if (enabled) {
+    savedMapZoom = map.getZoom();
+    drivingView = true;
+    syncMapInteractions();
     zoomManager.setZoom(savedDriveZoom);
     cameraController.reset(position, drive.heading);
-    cameraController.update(position, drive.heading, 0);
-    cameraController.applyToMap(map);
-    updateFieldOfView();
+    // FOV first, so the camera's zoom math uses the chase FOV immediately.
+    applyCurrentView();
     hud.setMode('drive');
     streetToggleEl.firstChild!.textContent = '2D MAP ';
   } else {
-    savedDriveZoom = zoomManager.getCurrentZoom();
-    map.jumpTo({ center: [position.lng, position.lat], zoom: MAP_MODE_ZOOM, pitch: 0, bearing: 0 });
+    // Save the target distance so a wheel zoom still in flight is not lost.
+    savedDriveZoom = zoomManager.getTargetZoom();
+    drivingView = false;
+    syncMapInteractions();
+    applyCurrentView();
     hud.setMode('map');
     streetToggleEl.firstChild!.textContent = '3D DRIVE ';
   }
@@ -287,20 +358,25 @@ function setDrivingView(enabled: boolean) {
 function driveVehicle(dt: number) {
   const accelerate = keys.has('w') || keys.has('arrowup');
   const brake = keys.has('s') || keys.has('arrowdown');
+  // Task 7.7: A/D and Left/Right only steer the vehicle. Nothing here (or in
+  // the map, whose keyboard handler is disabled) rotates the camera; the
+  // chase camera auto-follows the vehicle heading in tick().
   const steer =
     (keys.has('d') || keys.has('arrowright') ? 1 : 0) -
     (keys.has('a') || keys.has('arrowleft') ? 1 : 0);
 
-  stepDrive(drive, { accelerate, brake, steer, onRoad }, dt);
+  const appliedDt = stepDrive(drive, { accelerate, brake, steer, onRoad }, dt);
 
-  const now = performance.now();
-  if (roadSource && now - lastRoadRefresh > 500) refreshRoads();
-
-  const proposed = movePoint(position, drive.heading, drive.speed * dt);
+  const proposed = movePoint(position, drive.heading, drive.speed * appliedDt);
   const snapped = snapToRoad(proposed, drive.heading);
   if (snapped && snapped.distance < 8) {
     position = snapped.point;
     onRoad = true;
+    // Keep the nose aligned with the lane it is railed to (rate-limited so
+    // intersections do not snap-pop the heading).
+    if (Math.abs(drive.speed) > 0.5) {
+      drive.heading = alignHeadingToRoad(drive.heading, snapped.angle, 1.8 * appliedDt);
+    }
   } else {
     position = proposed;
     onRoad = false;
@@ -327,10 +403,12 @@ function currentStatus(): { text: string; tone: HudTone } {
 }
 
 let minimapTimer = 1;
+let previousGear: number | undefined;
 
 function updateDriveHud(dt: number) {
   const nav = navigation.update(position, drive.speed, dt);
-  const drivetrain = computeDrivetrain(drive.speed, drive.throttle);
+  const drivetrain = computeDrivetrain(drive.speed, drive.throttle, previousGear);
+  previousGear = /^[1-6]$/.test(drivetrain.gear) ? Number(drivetrain.gear) : undefined;
   hud.setSpeed(Math.abs(drive.speed) * 3.6, drivetrain.gear, drivetrain.rpm, drivetrain.rpmFraction, drivetrain.redline);
   hud.setNavigation(nav.hasRoute ? nav.maneuver : null);
 
@@ -344,7 +422,9 @@ function updateDriveHud(dt: number) {
     // Re-plan the route when the vehicle leaves it.
     if (nav.distanceToRoute > 40 && !refetchingRoute) {
       refetchingRoute = true;
+      const refetchId = ++routeRefetchId;
       fetchRoute(position, DESTINATION).then((coords) => {
+        if (refetchId !== routeRefetchId) return; // superseded (e.g. restart)
         routeCoords = coords;
         navigation.setRoute(coords);
         lastRouteDisplayIndex = 0;
@@ -355,7 +435,7 @@ function updateDriveHud(dt: number) {
   } else {
     const distance = metersBetween(position, DESTINATION);
     const total = Math.max(1, metersBetween(START, DESTINATION));
-    hud.setRouteInfo(distance, distance / 11, 1 - distance / total);
+    hud.setRouteInfo(distance, distance / 8, 1 - distance / total);
   }
 
   const status = currentStatus();
@@ -375,15 +455,35 @@ function updateDriveHud(dt: number) {
   }
 }
 
+/**
+ * Task 5.1-5.7 integration: every system advances from this one tick -
+ * driving model, road refresh around the vehicle, smooth zoom, chase or
+ * overhead camera, vehicle visuals, navigation/HUD/minimap (in
+ * updateDriveHud) - and the performance monitor samples in loop().
+ */
 function tick(dt: number) {
   if (running && !completed) driveVehicle(dt);
+
+  // Task 5.2: keep 3D roads + physics segments current around the vehicle,
+  // in either view and even after arrival (throttled; tiles change slowly).
+  const now = performance.now();
+  if (roadSource && now - lastRoadRefresh > 500) refreshRoads();
+
   zoomManager.update(dt);
   if (drivingView) {
+    // Chase camera auto-follows position + heading (Tasks 5.1, 7.7).
     cameraController.update(position, drive.heading, dt);
     cameraController.applyToMap(map);
-  } else {
-    // Keep the 2D map centered on the vehicle without touching zoom or pitch.
+  } else if (
+    !lastFollowedPosition ||
+    Math.abs(position.lng - lastFollowedPosition.lng) > 1e-7 ||
+    Math.abs(position.lat - lastFollowedPosition.lat) > 1e-7
+  ) {
+    // Overhead auto-follow: recenter only while the vehicle actually moves,
+    // without touching the map's own zoom/pitch/bearing (Task 7.6). When
+    // stationary the player can pan/zoom the 2D map freely.
     map.jumpTo({ center: [position.lng, position.lat] });
+    lastFollowedPosition = { ...position };
   }
 
   updateVehicleVisual(vehicle, {
@@ -391,6 +491,7 @@ function tick(dt: number) {
     steerAngle: drive.steerAngle,
     dt,
     braking: keys.has('s') || keys.has('arrowdown'),
+    accelerating: keys.has('w') || keys.has('arrowup'),
   });
 
   updateDriveHud(dt);
@@ -409,10 +510,15 @@ function loop(now: number) {
 }
 
 window.addEventListener('keydown', (event) => {
+  // Never steal keys from a form field, and never let browser shortcuts
+  // (Ctrl+R reload, Ctrl+V paste, ...) double as game controls.
+  const target = event.target as HTMLElement | null;
+  if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
   const key = event.key.toLowerCase();
   if (key === 'arrowup' || key === 'arrowdown' || key === 'arrowleft' || key === 'arrowright' || key === ' ') {
     event.preventDefault();
   }
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
   keys.add(key);
   if (event.repeat) return;
   if (key === 'r') reset();
@@ -420,8 +526,16 @@ window.addEventListener('keydown', (event) => {
 });
 window.addEventListener('keyup', (event) => keys.delete(event.key.toLowerCase()));
 window.addEventListener('blur', () => keys.clear());
-document.querySelector('#restart')!.addEventListener('click', reset);
-streetToggleEl.addEventListener('click', () => setDrivingView(!drivingView));
+// Blur after clicking so Space/Enter cannot re-trigger the button mid-drive.
+const restartEl = document.querySelector<HTMLButtonElement>('#restart')!;
+restartEl.addEventListener('click', () => {
+  reset();
+  restartEl.blur();
+});
+streetToggleEl.addEventListener('click', () => {
+  setDrivingView(!drivingView);
+  streetToggleEl.blur();
+});
 
 // Smooth continuous zoom with the scroll wheel (Requirement 1.1).
 // In 2D map mode the wheel zooms the map directly.
@@ -431,9 +545,16 @@ map.getCanvas().addEventListener('wheel', (event) => {
   } else {
     event.preventDefault();
     const next = Math.min(map.getMaxZoom(), Math.max(map.getMinZoom(), map.getZoom() - event.deltaY * 0.004));
+    savedMapZoom = next;
     map.jumpTo({ zoom: next });
   }
 }, { passive: false });
+
+// Remember overhead zoom however it changed (wheel, +/- buttons, pinch,
+// double-click) so it survives a round trip to drive mode (Task 7.6).
+map.on('zoomend', () => {
+  if (!drivingView) savedMapZoom = map.getZoom();
+});
 
 map.on('resize', updateFieldOfView);
 map.on('style.load', () => {
@@ -541,6 +662,7 @@ map.on('idle', () => {
   if (drivingView) applyCurrentView();
 });
 
+syncMapInteractions();
 reset();
 hud.setMode('drive');
 requestAnimationFrame(loop);

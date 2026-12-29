@@ -206,3 +206,265 @@ describe('CameraController behavior', () => {
     expect(farPose.pitch).toBeLessThanOrEqual(20);
   });
 });
+
+describe('CameraController audit coverage (Tasks 1, 2, 7.1, 7.7)', () => {
+  const start = { lng: -73.9857, lat: 40.7484 };
+
+  function offsetMeters(from: { lng: number; lat: number }, to: { lng: number; lat: number }) {
+    return {
+      east: (to.lng - from.lng) * 111320 * Math.cos((from.lat * Math.PI) / 180),
+      north: (to.lat - from.lat) * 111320,
+    };
+  }
+
+  it('defaults to 25m / 8m / damping 0.15 / look-ahead 10m / pitch 10-20', () => {
+    const controller = new CameraController(new ZoomManager());
+    expect(controller.config.defaultDistance).toBe(25);
+    expect(controller.config.minDistance).toBe(5);
+    expect(controller.config.maxDistance).toBe(500);
+    expect(controller.config.height).toBe(8);
+    expect(controller.config.lookAheadDistance).toBe(10);
+    expect(controller.config.dampingFactor).toBe(0.15);
+    expect(controller.config.minPitchAngle).toBe(10);
+    expect(controller.config.maxPitchAngle).toBe(20);
+    expect(dampingAlpha(0.15, 1 / 60)).toBeCloseTo(0.15, 10);
+    expect(dampingAlpha(0.15, 0)).toBe(0);
+    expect(dampingAlpha(0.15, Number.NaN)).toBe(0);
+
+    controller.reset(start, 0);
+    const pose = controller.update(start, 0, 0);
+    expect(pose.distance).toBe(25);
+    expect(pose.height).toBeCloseTo(8, 5);
+    expect(pose.pitch).toBeGreaterThanOrEqual(10);
+    expect(pose.pitch).toBeLessThanOrEqual(20);
+    // Center is the look-ahead point, 10m ahead of the vehicle.
+    const offset = offsetMeters(start, pose.center);
+    expect(offset.north).toBeCloseTo(10, 3);
+    expect(offset.east).toBeCloseTo(0, 3);
+  });
+
+  it('keeps pitch within 10-20 degrees at every zoom distance', () => {
+    const zoomManager = new ZoomManager();
+    const controller = new CameraController(zoomManager);
+    controller.reset(start, 0);
+    for (const distance of [5, 10, 25, 50, 100, 250, 500]) {
+      zoomManager.setZoom(distance);
+      const pose = controller.update(start, 0, 0);
+      expect(pose.distance).toBe(distance);
+      expect(pose.pitch).toBeGreaterThanOrEqual(10);
+      expect(pose.pitch).toBeLessThanOrEqual(20);
+    }
+  });
+
+  it('stays within 2 degrees of heading throughout a turn, not just at the end', () => {
+    for (const dt of [1 / 60, 1 / 30, 0.05]) {
+      const controller = new CameraController(new ZoomManager());
+      controller.reset(start, 0);
+      let heading = 0;
+      let pos = { ...start };
+      for (let frame = 0; frame < Math.round(4 / dt); frame++) {
+        // Yaw rate ramps up like the steering model, then holds.
+        const omega = 0.8 * (1 - Math.exp(-frame * dt * 9));
+        heading += omega * dt;
+        pos = {
+          lng: pos.lng + (Math.sin(heading) * 15 * dt) / 85000,
+          lat: pos.lat + (Math.cos(heading) * 15 * dt) / 111320,
+        };
+        const pose = controller.update(pos, heading, dt);
+        const headingDeg = ((heading * 180) / Math.PI) % 360;
+        expect(angleDifferenceDegrees(pose.bearing, headingDeg)).toBeLessThanOrEqual(2);
+      }
+    }
+  });
+
+  it('follows heading across the +/-180 degree wrap within 2 degrees', () => {
+    const controller = new CameraController(new ZoomManager());
+    let heading = 3.0; // just before +PI
+    controller.reset(start, heading);
+    for (let frame = 0; frame < 180; frame++) {
+      heading += 0.5 / 60;
+      const pose = controller.update(start, heading, 1 / 60);
+      const headingDeg = ((heading * 180) / Math.PI) % 360;
+      expect(angleDifferenceDegrees(pose.bearing, headingDeg)).toBeLessThanOrEqual(2);
+    }
+  });
+
+  it('Task 7.7: A/D at a standstill cannot rotate the camera', () => {
+    // A/D only steer; at a standstill the vehicle heading does not change,
+    // and the camera bearing follows the heading and nothing else.
+    const controller = new CameraController(new ZoomManager());
+    controller.reset(start, 0.3);
+    const first = controller.update(start, 0.3, 1 / 60);
+    for (let frame = 0; frame < 120; frame++) {
+      const pose = controller.update(start, 0.3, 1 / 60);
+      expect(pose.bearing).toBeCloseTo(first.bearing, 10);
+      expect(pose.center).toEqual(first.center);
+    }
+  });
+
+  it('Task 7.7: bearing follows heading only, not direction of travel', () => {
+    // Reversing / sliding sideways with the nose pointing north must not
+    // swing the camera around to the velocity direction.
+    const controller = new CameraController(new ZoomManager());
+    controller.reset(start, 0);
+    let pos = { ...start };
+    let pose = controller.update(pos, 0, 1 / 60);
+    for (let frame = 0; frame < 240; frame++) {
+      pos = { lng: pos.lng - 3 / 60 / 85000, lat: pos.lat - 5 / 60 / 111320 };
+      pose = controller.update(pos, 0, 1 / 60);
+      expect(angleDifferenceDegrees(pose.bearing, 0)).toBeLessThanOrEqual(0.001);
+    }
+    // Look-ahead center settles 10m ahead of the (reversing) vehicle.
+    const offset = offsetMeters(pos, pose.center);
+    expect(offset.north).toBeCloseTo(10, 0);
+    expect(Math.abs(offset.east)).toBeLessThan(0.5);
+  });
+
+  it('damps an abrupt heading snap without overshooting it', () => {
+    const controller = new CameraController(new ZoomManager());
+    controller.reset(start, 0);
+    controller.update(start, 0, 1 / 60);
+    const snapDeg = (0.5 * 180) / Math.PI;
+    let pose = controller.update(start, 0.5, 1 / 60);
+    // First frame moves only partway (damping 0.15), never past the target.
+    expect(pose.bearing).toBeGreaterThan(0);
+    expect(pose.bearing).toBeLessThan(snapDeg / 2);
+    for (let frame = 0; frame < 180; frame++) {
+      pose = controller.update(start, 0.5, 1 / 60);
+      expect(pose.bearing).toBeLessThanOrEqual(snapDeg + 0.001);
+    }
+    expect(angleDifferenceDegrees(pose.bearing, snapDeg)).toBeLessThanOrEqual(2);
+  });
+
+  it('starts aligned on the first update instead of swinging from north', () => {
+    const controller = new CameraController(new ZoomManager());
+    const pose = controller.update(start, 1.2, 1 / 60);
+    expect(angleDifferenceDegrees(pose.bearing, (1.2 * 180) / Math.PI)).toBeLessThanOrEqual(0.001);
+  });
+
+  it('keeps the look-ahead center 10m ahead at steady speed', () => {
+    const controller = new CameraController(new ZoomManager());
+    const heading = 0.4;
+    controller.reset(start, heading);
+    let pos = { ...start };
+    let pose = controller.update(pos, heading, 1 / 60);
+    for (let frame = 0; frame < 240; frame++) {
+      pos = {
+        lng: pos.lng + (Math.sin(heading) * 15) / 60 / 85000,
+        lat: pos.lat + (Math.cos(heading) * 15) / 60 / 111320,
+      };
+      pose = controller.update(pos, heading, 1 / 60);
+    }
+    const offset = offsetMeters(pos, pose.center);
+    const forward = offset.east * Math.sin(heading) + offset.north * Math.cos(heading);
+    const lateral = offset.east * Math.cos(heading) - offset.north * Math.sin(heading);
+    expect(forward).toBeCloseTo(10, 0);
+    expect(Math.abs(lateral)).toBeLessThan(0.5);
+  });
+
+  it('Task 7.1: obstacle avoidance pitches up without changing the zoom', () => {
+    type MapArg = Parameters<CameraController['setMap']>[0];
+    let buildingHeight = 0;
+    const fakeMap = {
+      getCanvas: () => ({ clientHeight: 800 }),
+      getVerticalFieldOfView: () => 36.87,
+      getStyle: () => ({
+        layers: [{ id: '3d-buildings', type: 'fill-extrusion', 'source-layer': 'building' }],
+      }),
+      queryRenderedFeatures: () =>
+        buildingHeight > 0 ? [{ properties: { render_height: buildingHeight } }] : [],
+    } as unknown as MapArg;
+
+    const clear = new CameraController(new ZoomManager(), {}, fakeMap);
+    clear.reset(start, 0);
+    let clearPose = clear.update(start, 0, 1 / 60);
+    for (let frame = 0; frame < 180; frame++) clearPose = clear.update(start, 0, 1 / 60);
+
+    buildingHeight = 100; // scaled to 30m by the building adjuster
+    const blocked = new CameraController(new ZoomManager(), {}, fakeMap);
+    blocked.reset(start, 0);
+    let blockedPose = blocked.update(start, 0, 1 / 60);
+    for (let frame = 0; frame < 600; frame++) blockedPose = blocked.update(start, 0, 1 / 60);
+
+    expect(blockedPose.pitch).toBeGreaterThan(20);
+    expect(blockedPose.pitch).toBeLessThanOrEqual(MAX_OBSTACLE_PITCH);
+    expect(blockedPose.height).toBeGreaterThan(clearPose.height);
+    // Fixed zoom: distance, MapLibre zoom, and bearing are untouched.
+    expect(blockedPose.distance).toBe(clearPose.distance);
+    expect(blockedPose.zoom).toBeCloseTo(clearPose.zoom, 10);
+    expect(blockedPose.bearing).toBeCloseTo(clearPose.bearing, 10);
+    // The camera moves forward (less far behind) instead of zooming.
+    expect(Math.abs(blocked.state.position.z)).toBeLessThan(Math.abs(clear.state.position.z));
+
+    // Building gone: pitch settles back into the normal 10-20 range.
+    buildingHeight = 0;
+    for (let frame = 0; frame < 600; frame++) blockedPose = blocked.update(start, 0, 1 / 60);
+    expect(blockedPose.pitch).toBeGreaterThanOrEqual(10);
+    expect(blockedPose.pitch).toBeLessThanOrEqual(20);
+    expect(blockedPose.zoom).toBeCloseTo(clearPose.zoom, 10);
+  });
+
+  it('enforces a custom camera distance range on the zoom manager', () => {
+    const zoomManager = new ZoomManager();
+    const controller = new CameraController(zoomManager, {
+      minDistance: 10,
+      maxDistance: 100,
+      defaultDistance: 250,
+    });
+    expect(controller.config.defaultDistance).toBe(100);
+    expect(zoomManager.getConfig().minZoom).toBe(10);
+    expect(zoomManager.getConfig().maxZoom).toBe(100);
+    controller.handleZoom(1000);
+    expect(zoomManager.getTargetZoom()).toBe(100);
+    zoomManager.setZoom(500);
+    expect(zoomManager.getCurrentZoom()).toBe(100);
+    controller.reset(start, 0);
+    expect(controller.update(start, 0, 0).distance).toBe(100);
+  });
+
+  it('sanitizes invalid config instead of producing NaN poses', () => {
+    const controller = new CameraController(new ZoomManager(), {
+      dampingFactor: Number.NaN,
+      minDistance: 500,
+      maxDistance: 5,
+      height: -3,
+      lookAheadDistance: Number.POSITIVE_INFINITY,
+    });
+    expect(controller.config.dampingFactor).toBe(0.15);
+    expect(controller.config.minDistance).toBe(5);
+    expect(controller.config.maxDistance).toBe(500);
+    expect(controller.config.height).toBe(0);
+    expect(controller.config.lookAheadDistance).toBe(10);
+    controller.reset(start, 0);
+    const pose = controller.update(start, 0, 1 / 60);
+    expect(Number.isFinite(pose.zoom)).toBe(true);
+    expect(Number.isFinite(pose.pitch)).toBe(true);
+    const geometry = computeChaseGeometry(Number.NaN, Number.NaN, Number.NaN, 20, 10);
+    expect(Number.isFinite(geometry.pitch)).toBe(true);
+    expect(geometry.pitch).toBeGreaterThanOrEqual(10);
+    expect(geometry.pitch).toBeLessThanOrEqual(20);
+  });
+
+  it('ignores a non-finite frame instead of poisoning the tracker', () => {
+    const controller = new CameraController(new ZoomManager());
+    expect(() => controller.update({ lng: Number.NaN, lat: 0 }, 0, 1 / 60)).toThrow(RangeError);
+    controller.reset(start, 0);
+    const good = controller.update(start, 0, 1 / 60);
+    const bad = controller.update(start, Number.NaN, 1 / 60);
+    expect(bad.bearing).toBeCloseTo(good.bearing, 10);
+    const next = controller.update(start, 0, 1 / 60);
+    expect(Number.isFinite(next.bearing)).toBe(true);
+    expect(Number.isFinite(next.center.lat)).toBe(true);
+  });
+
+  it('returns pose copies that cannot corrupt controller state', () => {
+    const controller = new CameraController(new ZoomManager());
+    controller.reset(start, 0);
+    const pose = controller.update(start, 0, 0);
+    pose.center.lat = 0;
+    pose.bearing = 999;
+    const fresh = controller.getPose() as CameraPose;
+    expect(fresh.center.lat).not.toBe(0);
+    expect(fresh.bearing).not.toBe(999);
+  });
+});

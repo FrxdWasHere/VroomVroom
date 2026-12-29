@@ -1,7 +1,14 @@
 import type maplibregl from 'maplibre-gl';
 
 /**
- * Configuration interface for building height scaling
+ * Configuration interface for building height scaling.
+ *
+ * Values are sanitized in the constructor so the Requirement 2 bounds
+ * always hold, whatever a caller passes:
+ * - heightMultiplier is clamped to at most 0.3 (Requirement 2.1)
+ * - maxHeight is clamped to at most 40 meters (Requirement 2.2)
+ * - minHeight is clamped to at least 3 meters (Requirement 2.3)
+ * Non-finite or non-positive values fall back to the defaults.
  */
 export interface BuildingScaleConfig {
   /**
@@ -32,6 +39,32 @@ const DEFAULT_CONFIG: BuildingScaleConfig = {
   minHeight: 3,
 };
 
+/** Hard Requirement 2 bounds; configuration may tighten, never loosen. */
+const MAX_HEIGHT_MULTIPLIER = 0.3;
+const MAX_BUILDING_HEIGHT = 40;
+const MIN_BUILDING_HEIGHT = 3;
+
+function sanitizeConfig(config?: Partial<BuildingScaleConfig>): BuildingScaleConfig {
+  const merged = { ...DEFAULT_CONFIG, ...config };
+
+  const heightMultiplier =
+    Number.isFinite(merged.heightMultiplier) && merged.heightMultiplier > 0
+      ? Math.min(merged.heightMultiplier, MAX_HEIGHT_MULTIPLIER)
+      : DEFAULT_CONFIG.heightMultiplier;
+
+  const maxHeight =
+    Number.isFinite(merged.maxHeight) && merged.maxHeight > 0
+      ? Math.min(Math.max(merged.maxHeight, MIN_BUILDING_HEIGHT), MAX_BUILDING_HEIGHT)
+      : DEFAULT_CONFIG.maxHeight;
+
+  const minHeight =
+    Number.isFinite(merged.minHeight) && merged.minHeight > 0
+      ? Math.min(Math.max(merged.minHeight, MIN_BUILDING_HEIGHT), maxHeight)
+      : DEFAULT_CONFIG.minHeight;
+
+  return { heightMultiplier, maxHeight, minHeight };
+}
+
 /**
  * BuildingScaleAdjuster reduces building heights to maintain realistic
  * proportions from a driving perspective.
@@ -41,7 +74,7 @@ const DEFAULT_CONFIG: BuildingScaleConfig = {
  * driver's field of view.
  */
 export class BuildingScaleAdjuster {
-  config: BuildingScaleConfig;
+  readonly config: Readonly<BuildingScaleConfig>;
 
   /**
    * Creates a new BuildingScaleAdjuster instance
@@ -50,12 +83,10 @@ export class BuildingScaleAdjuster {
    *                 - heightMultiplier: 0.3 (30% of original height)
    *                 - maxHeight: 40 meters
    *                 - minHeight: 3 meters
+   *                 Out-of-spec values are clamped to the Requirement 2 bounds.
    */
   constructor(config?: Partial<BuildingScaleConfig>) {
-    this.config = {
-      ...DEFAULT_CONFIG,
-      ...config,
-    };
+    this.config = Object.freeze(sanitizeConfig(config));
   }
 
   /**
@@ -65,10 +96,16 @@ export class BuildingScaleAdjuster {
    * 1. Multiply original height by heightMultiplier
    * 2. Clamp result between minHeight and maxHeight
    *
+   * Non-finite input (NaN) and non-positive heights yield minHeight,
+   * matching the max(minHeight, min(H * multiplier, maxHeight)) formula
+   * (design Property 4) instead of propagating NaN into rendering or
+   * camera obstacle math.
+   *
    * @param originalHeight - The original building height in meters
    * @returns The scaled height in meters
    */
   scaleHeight(originalHeight: number): number {
+    if (Number.isNaN(originalHeight)) return this.config.minHeight;
     const scaledHeight = originalHeight * this.config.heightMultiplier;
     return Math.max(this.config.minHeight, Math.min(scaledHeight, this.config.maxHeight));
   }
@@ -78,7 +115,11 @@ export class BuildingScaleAdjuster {
    * height scaling (Requirements 2.1, 2.2, 2.3, 2.5).
    *
    * Modifies the fill-extrusion-height and fill-extrusion-base paint
-   * properties with expressions so the scaling applies at every zoom level.
+   * properties with expressions so the scaling applies at every zoom level:
+   * the expressions contain no zoom interpolation, so the same scaled
+   * height is used regardless of zoom (Requirement 2.5). Whether a layer
+   * itself is visible at a given zoom (its minzoom/maxzoom) is a style
+   * decision left to the layer's owner.
    *
    * @param map - The MapLibre GL map instance to adjust
    */
@@ -96,8 +137,9 @@ export class BuildingScaleAdjuster {
 
     for (const layer of layers) {
       if (layer.type !== 'fill-extrusion') continue;
+      const sourceLayer = layer['source-layer']?.toLowerCase() ?? '';
       const isBuildingLayer =
-        layer['source-layer'] === 'building' || layer.id.toLowerCase().includes('building');
+        sourceLayer.includes('building') || layer.id.toLowerCase().includes('building');
       if (!isBuildingLayer) continue;
       this.applyToLayer(map, layer.id);
     }
@@ -130,17 +172,25 @@ export class BuildingScaleAdjuster {
       ['get', 'min_height'],
       0,
     ];
+    // Base scales with the building, never below ground and never above
+    // the scaled top (bad source data must not invert the extrusion).
     const scaledBase: unknown = [
-      'min',
-      scaledHeight,
-      ['*', rawBase, heightMultiplier],
+      'max',
+      0,
+      ['min', scaledHeight, ['*', rawBase, heightMultiplier]],
     ];
 
+    // Set each property independently so a failure on one (e.g. a layer
+    // removed mid-style-load) does not leave the other unscaled.
     try {
       map.setPaintProperty(layerId, 'fill-extrusion-height', scaledHeight);
+    } catch (error) {
+      console.warn(`Could not scale building layer "${layerId}" height:`, error);
+    }
+    try {
       map.setPaintProperty(layerId, 'fill-extrusion-base', scaledBase);
     } catch (error) {
-      console.warn(`Could not scale building layer "${layerId}":`, error);
+      console.warn(`Could not scale building layer "${layerId}" base:`, error);
     }
   }
 

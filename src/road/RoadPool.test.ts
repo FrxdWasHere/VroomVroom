@@ -57,10 +57,50 @@ describe('PooledMesh', () => {
     expect(pooled.mesh.visible).toBe(true);
   });
 
-  it('truncates data that exceeds capacity', () => {
+  it('grows instead of truncating data that exceeds capacity', () => {
     const pooled = new PooledMesh(new THREE.MeshBasicMaterial(), 2);
+    const mesh = pooled.mesh;
+    // Truncation used to cut long roads off mid-segment, leaving gaps.
+    expect(pooled.setData(triangleData())).toBe(true);
+    expect(pooled.geometry.drawRange.count).toBe(3);
+    expect(pooled.getVertexCount()).toBe(3);
+    expect(pooled.capacity).toBeGreaterThanOrEqual(3);
+    expect(pooled.mesh).toBe(mesh);
+    // After growing, subsequent fits reuse the same buffers again.
+    const positionAttribute = pooled.geometry.getAttribute('position');
+    pooled.setData(triangleData(5));
+    expect(pooled.geometry.getAttribute('position')).toBe(positionAttribute);
+  });
+
+  it('draws whole triangles only and maintains a bounding sphere', () => {
+    const pooled = new PooledMesh(new THREE.MeshBasicMaterial(), 16);
+    const data = triangleData();
+    // Append a stray fourth vertex: it must not enter the draw range.
+    const withStray: RoadMeshData = {
+      positions: new Float32Array([...data.positions, 9, 9, 9]),
+      normals: new Float32Array([...data.normals, 0, 1, 0]),
+      uvs: new Float32Array([...data.uvs, 0, 0]),
+      colors: new Float32Array([...data.colors, 1, 1, 1]),
+    };
+    pooled.setData(withStray);
+    expect(pooled.geometry.drawRange.count).toBe(3);
+    const sphere = pooled.geometry.boundingSphere!;
+    expect(sphere.center.x).toBeCloseTo(0.5, 5);
+    expect(sphere.center.z).toBeCloseTo(0.5, 5);
+    expect(sphere.radius).toBeGreaterThan(0.7);
+    pooled.clear();
+    expect(pooled.geometry.boundingSphere!.radius).toBe(0);
+    expect(pooled.getVertexCount()).toBe(0);
+  });
+
+  it('a cleared slot is not stuck hidden by a previous cull', () => {
+    const pooled = new PooledMesh(new THREE.MeshBasicMaterial(), 3);
     pooled.setData(triangleData());
-    expect(pooled.geometry.drawRange.count).toBe(2);
+    pooled.setVisible(false);
+    expect(pooled.mesh.visible).toBe(false);
+    pooled.clear();
+    pooled.setData(triangleData());
+    expect(pooled.mesh.visible).toBe(true);
   });
 });
 

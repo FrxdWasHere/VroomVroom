@@ -32,6 +32,10 @@ export function createAsphaltTexture(): THREE.CanvasTexture | null {
     return seed / 2147483647;
   };
 
+  // Draw every mark at all 9 toroidal offsets so the texture tiles
+  // seamlessly under RepeatWrapping (UVs repeat every 6m of road);
+  // marks clipped at an edge reappear on the opposite edge.
+  const offsets = [-size, 0, size];
   for (let i = 0; i < 1400; i++) {
     const x = Math.floor(random() * size);
     const y = Math.floor(random() * size);
@@ -39,23 +43,36 @@ export function createAsphaltTexture(): THREE.CanvasTexture | null {
     const alpha = 0.25 + random() * 0.45;
     context.fillStyle = `rgba(${shade}, ${shade + 2}, ${shade + 5}, ${alpha})`;
     const grain = 1 + Math.floor(random() * 2);
-    context.fillRect(x, y, grain, grain);
+    for (const ox of offsets) {
+      for (const oy of offsets) {
+        context.fillRect(x + ox, y + oy, grain, grain);
+      }
+    }
   }
 
-  // A few faint cracks / patches
+  // A few faint cracks / patches, also wrapped toroidally.
   context.strokeStyle = 'rgba(28, 29, 31, 0.35)';
   context.lineWidth = 1;
   for (let i = 0; i < 6; i++) {
-    context.beginPath();
+    const points: [number, number][] = [];
     let x = random() * size;
     let y = random() * size;
-    context.moveTo(x, y);
+    points.push([x, y]);
     for (let step = 0; step < 4; step++) {
       x += (random() - 0.5) * 24;
       y += (random() - 0.5) * 24;
-      context.lineTo(x, y);
+      points.push([x, y]);
     }
-    context.stroke();
+    for (const ox of offsets) {
+      for (const oy of offsets) {
+        context.beginPath();
+        context.moveTo(points[0][0] + ox, points[0][1] + oy);
+        for (let p = 1; p < points.length; p++) {
+          context.lineTo(points[p][0] + ox, points[p][1] + oy);
+        }
+        context.stroke();
+      }
+    }
   }
 
   const texture = new THREE.CanvasTexture(canvas);
@@ -72,9 +89,22 @@ export function createAsphaltTexture(): THREE.CanvasTexture | null {
  * Uses vertex colors for edge ambient occlusion.
  */
 export function createAsphaltMaterial(): THREE.MeshStandardMaterial {
+  const texture = createAsphaltTexture();
+  // Reuse the speckle as a bump map so the surface reads rough (4.7/6.2).
+  // A clone because bump data must be linear, not sRGB like the color map.
+  const bumpTexture = texture ? texture.clone() : null;
+  if (bumpTexture) {
+    bumpTexture.colorSpace = THREE.NoColorSpace;
+    bumpTexture.needsUpdate = true;
+  }
   return new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: createAsphaltTexture(),
+    // With a texture, white lets the dark-gray asphalt texels show as-is.
+    // Without one (no canvas: tests/SSR) fall back to the design's dark
+    // gray instead of rendering white roads (Requirement 4.7).
+    color: texture ? 0xffffff : 0x3a3a3a,
+    map: texture,
+    bumpMap: bumpTexture,
+    bumpScale: 0.2,
     roughness: 0.92,
     metalness: 0.05,
     side: THREE.DoubleSide,

@@ -406,3 +406,139 @@ describe('ZoomManager', () => {
     });
   });
 });
+
+describe('ZoomManager audit coverage (Task 1)', () => {
+  it('clamps the cubic easing input and survives NaN', () => {
+    expect(cubicEaseOut(-1)).toBe(0);
+    expect(cubicEaseOut(2)).toBe(1);
+    expect(cubicEaseOut(Number.NaN)).toBe(0);
+    expect(cubicEaseOut(Number.POSITIVE_INFINITY)).toBe(1);
+    // Monotonic over the whole transition (no backward zoom steps).
+    let previous = 0;
+    for (let i = 0; i <= 100; i++) {
+      const value = cubicEaseOut(i / 100);
+      expect(value).toBeGreaterThanOrEqual(previous);
+      previous = value;
+    }
+  });
+
+  it('starts inside a custom range and normalizes a reversed range', () => {
+    const custom = new ZoomManager({ minZoom: 50, maxZoom: 200 });
+    expect(custom.getCurrentZoom()).toBe(50);
+    expect(custom.getTargetZoom()).toBe(50);
+
+    const reversed = new ZoomManager({ minZoom: 200, maxZoom: 50 });
+    expect(reversed.getConfig().minZoom).toBe(50);
+    expect(reversed.getConfig().maxZoom).toBe(200);
+    expect(reversed.getCurrentZoom()).toBeGreaterThanOrEqual(50);
+    expect(reversed.getCurrentZoom()).toBeLessThanOrEqual(200);
+  });
+
+  it('falls back to defaults for invalid config values', () => {
+    const zoom = new ZoomManager({
+      minZoom: Number.NaN,
+      maxZoom: Number.NaN,
+      interpolationSpeed: 0,
+      zoomSpeed: Number.NaN,
+    });
+    expect(zoom.getConfig().minZoom).toBe(5);
+    expect(zoom.getConfig().maxZoom).toBe(500);
+    expect(zoom.getConfig().interpolationSpeed).toBe(0.08);
+    zoom.adjustZoom(75);
+    for (let i = 0; i < 600 && zoom.isTransitioning(); i++) zoom.update(1 / 60);
+    expect(zoom.getCurrentZoom()).toBeCloseTo(100, 5);
+  });
+
+  it('normalizes wheel deltaMode (lines and pages) to pixels', () => {
+    const zoom = new ZoomManager();
+    const lineEvent = {
+      deltaY: 3,
+      deltaMode: 1,
+      preventDefault: () => undefined,
+    } as unknown as WheelEvent;
+    zoom.handleWheelEvent(lineEvent);
+    expect(zoom.getTargetZoom()).toBeCloseTo(25 + 3 * 16 * 0.1, 10);
+
+    const pageZoom = new ZoomManager();
+    const pageEvent = {
+      deltaY: 1,
+      deltaMode: 2,
+      preventDefault: () => undefined,
+    } as unknown as WheelEvent;
+    pageZoom.handleWheelEvent(pageEvent);
+    expect(pageZoom.getTargetZoom()).toBeCloseTo(25 + 400 * 0.1, 10);
+  });
+
+  it('ignores NaN setZoom / update instead of poisoning the zoom', () => {
+    const zoom = new ZoomManager();
+    zoom.setZoom(Number.NaN);
+    expect(zoom.getCurrentZoom()).toBe(25);
+    zoom.setZoom(Number.POSITIVE_INFINITY);
+    expect(zoom.getCurrentZoom()).toBe(500);
+    zoom.setZoom(Number.NEGATIVE_INFINITY);
+    expect(zoom.getCurrentZoom()).toBe(5);
+
+    zoom.setZoom(25);
+    zoom.adjustZoom(75);
+    zoom.update(Number.NaN);
+    expect(zoom.getCurrentZoom()).toBe(25);
+    zoom.update(Number.POSITIVE_INFINITY);
+    expect(zoom.getCurrentZoom()).toBe(25);
+    zoom.update(10);
+    expect(zoom.getCurrentZoom()).toBe(100);
+  });
+
+  it('setRange re-clamps current and target zoom', () => {
+    const zoom = new ZoomManager();
+    zoom.setZoom(400);
+    zoom.setRange(5, 100);
+    expect(zoom.getCurrentZoom()).toBe(100);
+    expect(zoom.getTargetZoom()).toBe(100);
+    expect(zoom.isTransitioning()).toBe(false);
+
+    zoom.setZoom(10);
+    zoom.setRange(50, 500);
+    expect(zoom.getCurrentZoom()).toBe(50);
+    zoom.adjustZoom(-1000);
+    expect(zoom.getTargetZoom()).toBe(50);
+  });
+
+  it('does not jump when retargeted mid-transition', () => {
+    const zoom = new ZoomManager();
+    zoom.adjustZoom(175); // target 200m
+    for (let i = 0; i < 10; i++) zoom.update(1 / 60);
+    const before = zoom.getCurrentZoom();
+    expect(before).toBeGreaterThan(25);
+    expect(before).toBeLessThan(200);
+
+    zoom.adjustZoom(-100); // reverse to 100m mid-flight
+    expect(zoom.getTargetZoom()).toBe(100);
+    // Position is continuous at the retarget instant (Requirement 1.4).
+    expect(zoom.getCurrentZoom()).toBe(before);
+
+    let previous = before;
+    for (let i = 0; i < 1200 && zoom.isTransitioning(); i++) {
+      zoom.update(1 / 60);
+      const current = zoom.getCurrentZoom();
+      expect(current).toBeGreaterThanOrEqual(5);
+      expect(current).toBeLessThanOrEqual(500);
+      // Monotonic toward the new target, whichever side it started on.
+      if (before > 100) expect(current).toBeLessThanOrEqual(previous + 0.001);
+      else expect(current).toBeGreaterThanOrEqual(previous - 0.001);
+      previous = current;
+    }
+    expect(zoom.getCurrentZoom()).toBeCloseTo(100, 5);
+  });
+
+  it('stays clamped at the bounds without starting a transition', () => {
+    const zoom = new ZoomManager();
+    zoom.setZoom(500);
+    zoom.adjustZoom(100);
+    expect(zoom.getTargetZoom()).toBe(500);
+    expect(zoom.isTransitioning()).toBe(false);
+    zoom.setZoom(5);
+    zoom.adjustZoom(-100);
+    expect(zoom.getTargetZoom()).toBe(5);
+    expect(zoom.isTransitioning()).toBe(false);
+  });
+});
