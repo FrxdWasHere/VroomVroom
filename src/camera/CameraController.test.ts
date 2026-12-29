@@ -469,3 +469,78 @@ describe('CameraController audit coverage (Tasks 1, 2, 7.1, 7.7)', () => {
     expect(fresh.bearing).not.toBe(999);
   });
 });
+
+describe('locked drive POV (cursor cannot affect the camera)', () => {
+  const start = { lng: -73.9857, lat: 40.7484 };
+  // Exactly the config main.ts runs: fixed 11m / 3.6m / 14m, no obstacle pitch.
+  const lockedConfig = {
+    defaultDistance: 11,
+    minDistance: 11,
+    maxDistance: 11,
+    height: 3.6,
+    lookAheadDistance: 14,
+    obstacleAvoidance: false,
+  };
+
+  it('keeps distance, height and pitch fixed against wheel/zoom input', () => {
+    const zoomManager = new ZoomManager();
+    const controller = new CameraController(zoomManager, lockedConfig);
+    controller.reset(start, 0);
+    const before = controller.update(start, 0, 0);
+    expect(before.distance).toBe(11);
+    expect(before.height).toBeCloseTo(3.6, 5);
+    expect(before.pitch).toBeCloseTo(90 - (Math.atan2(3.6, 25) * 180) / Math.PI, 5);
+
+    // Every zoom path a cursor could reach: wheel events both ways,
+    // direct set/adjust, and the controller's own zoom entry point.
+    zoomManager.handleWheelEvent(new WheelEvent('wheel', { deltaY: -1200 }));
+    zoomManager.handleWheelEvent(new WheelEvent('wheel', { deltaY: 1200 }));
+    zoomManager.setZoom(500);
+    zoomManager.adjustZoom(-400);
+    controller.handleZoom(250);
+    for (let frame = 0; frame < 120; frame++) zoomManager.update(1 / 60);
+
+    const after = controller.update(start, 0, 1 / 60);
+    expect(after.distance).toBe(11);
+    expect(after.height).toBeCloseTo(before.height, 10);
+    expect(after.pitch).toBeCloseTo(before.pitch, 10);
+    expect(after.zoom).toBeCloseTo(before.zoom, 10);
+  });
+
+  it('never pitches up for buildings when locked (no obstacle sampling)', () => {
+    let queried = false;
+    const fakeMap = {
+      getCanvas: () => ({ clientHeight: 800 }),
+      getVerticalFieldOfView: () => 36.87,
+      getStyle: () => ({ layers: [{ id: '3d-buildings', type: 'fill-extrusion', 'source-layer': 'building' }] }),
+      queryRenderedFeatures: () => {
+        queried = true;
+        return [{ properties: { render_height: 120 } }];
+      },
+    };
+    const controller = new CameraController(
+      new ZoomManager(),
+      lockedConfig,
+      fakeMap as never,
+    );
+    controller.reset(start, 0);
+    let pose = controller.update(start, 0, 1 / 60);
+    for (let frame = 0; frame < 120; frame++) pose = controller.update(start, 0, 1 / 60);
+    expect(queried).toBe(false);
+    expect(pose.height).toBeCloseTo(3.6, 5);
+    expect(pose.pitch).toBeCloseTo(90 - (Math.atan2(3.6, 25) * 180) / Math.PI, 5);
+  });
+
+  it('still follows position and heading - only the framing is locked', () => {
+    const controller = new CameraController(new ZoomManager(), lockedConfig);
+    controller.reset(start, 0);
+    const north = controller.update(start, 0, 0);
+    const east = { lng: start.lng + 0.001, lat: start.lat };
+    let pose = north;
+    for (let frame = 0; frame < 180; frame++) pose = controller.update(east, Math.PI / 2, 1 / 60);
+    expect(angleDifferenceDegrees(pose.bearing, 90)).toBeLessThanOrEqual(2);
+    expect(pose.center.lng).toBeGreaterThan(north.center.lng);
+    expect(pose.distance).toBe(11);
+    expect(pose.pitch).toBeCloseTo(north.pitch, 10);
+  });
+});

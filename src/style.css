@@ -161,6 +161,11 @@ kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; 
 .mode-map .controls { display: none; }
 .mode-map .maplibregl-ctrl-group { display: block; }
 .mode-drive .maplibregl-ctrl-group { display: none; }
+/* Locked drive POV: no grab/grabbing cursor inviting a drag that does
+   nothing - the cursor has no camera job in drive mode. */
+.mode-drive .maplibregl-canvas-container,
+.mode-drive .maplibregl-canvas-container:active,
+.mode-drive .maplibregl-canvas { cursor: default !important; }
 .mode-map .mission-card { top: calc(var(--edge-top) + 54px); bottom: auto; }
 .mode-map .status { bottom: var(--edge-bottom); }
 

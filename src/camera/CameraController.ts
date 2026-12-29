@@ -53,6 +53,13 @@ export interface CameraConfig {
   maxPitchAngle: number;
   maxObstacleHeight: number;
   obstacleClearance: number;
+  /**
+   * When false the framing is locked: pitch/height never deviate for
+   * buildings either, so the POV is exactly the fixed low chase framing.
+   * The game runs locked (cursor must not affect the POV); the default
+   * stays true for the standalone controller/spec behavior.
+   */
+  obstacleAvoidance: boolean;
 }
 
 export interface CameraState {
@@ -92,6 +99,7 @@ const DEFAULT_CONFIG: CameraConfig = {
   maxPitchAngle: 18,
   maxObstacleHeight: 48,
   obstacleClearance: 2,
+  obstacleAvoidance: true,
 };
 
 const DEFAULT_CANVAS_HEIGHT = 800;
@@ -171,6 +179,7 @@ function sanitizeConfig(config: Partial<CameraConfig>): CameraConfig {
       0,
       finiteOr(merged.obstacleClearance, DEFAULT_CONFIG.obstacleClearance),
     ),
+    obstacleAvoidance: merged.obstacleAvoidance !== false,
   };
 }
 
@@ -373,7 +382,7 @@ export class CameraController {
     );
   }
 
-  /** Adjust zoom distance by a delta in meters (used by wheel and keyboard zoom). */
+  /** Adjust zoom distance by a delta in meters (programmatic only; no cursor input in drive mode). */
   handleZoom(delta: number): void {
     this.zoomManager.adjustZoom(delta);
   }
@@ -485,7 +494,7 @@ export class CameraController {
 
     // Obstacle avoidance (Requirement 3.7): sampled a few times per second
     // along the ground line from the vehicle to the camera.
-    if (this.map && dt > 0) {
+    if (this.map && dt > 0 && this.config.obstacleAvoidance) {
       this.obstacleTimer -= dt;
       if (this.obstacleTimer <= 0) {
         this.obstacleTimer = OBSTACLE_SAMPLE_INTERVAL;
@@ -498,7 +507,7 @@ export class CameraController {
       const obstacleAlpha = dampingAlpha(this.config.dampingFactor, dt);
       this.smoothedObstacleHeight +=
         (this.targetObstacleHeight - this.smoothedObstacleHeight) * obstacleAlpha;
-    } else if (!this.map) {
+    } else if (!this.map || !this.config.obstacleAvoidance) {
       this.smoothedObstacleHeight = this.config.height;
       this.targetObstacleHeight = this.config.height;
     }

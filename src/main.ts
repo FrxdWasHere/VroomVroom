@@ -36,14 +36,22 @@ const map = new maplibregl.Map({
   pitch: 82, // low chase POV; MapLibre pitch 0 would be top-down
   bearing: 0,
   attributionControl: false,
+  // Locked drive POV: the cursor must never move the camera. Every map
+  // gesture starts disabled; syncMapInteractions() re-enables pan/zoom
+  // only in the overhead 2D map, never in drive mode.
+  dragPan: false,
   dragRotate: false,
+  boxZoom: false,
+  doubleClickZoom: false,
+  touchZoomRotate: false,
+  touchPitch: false,
   // Task 7.7: the map's own keyboard handler stays off so A/D (and the arrow
   // keys) only steer the vehicle; the camera follows the vehicle heading.
   keyboard: false,
   maxZoom: 24,
   minZoom: 10,
   maxPitch: 85,
-  // Wheel zoom is handled manually below: chase distance in drive mode,
+  // Wheel is handled manually below: ignored in drive mode (locked POV),
   // map zoom in overhead mode.
   scrollZoom: false,
 });
@@ -81,7 +89,18 @@ const roadManager = new RoadManager(map);
 scene.add(roadManager.getGroup());
 
 const zoomManager = new ZoomManager();
-const cameraController = new CameraController(zoomManager, {}, map);
+// Fixed low chase framing from the reference: 11m behind, 3.6m high, 14m
+// look-ahead, MapLibre pitch ~81.8. min=max=default distance and obstacle
+// avoidance off, so nothing - cursor, wheel, or buildings - can change
+// the distance, height, or pitch. Only position + heading follow the car.
+const cameraController = new CameraController(zoomManager, {
+  defaultDistance: DEFAULT_DRIVE_ZOOM,
+  minDistance: DEFAULT_DRIVE_ZOOM,
+  maxDistance: DEFAULT_DRIVE_ZOOM,
+  height: 3.6,
+  lookAheadDistance: 14,
+  obstacleAvoidance: false,
+}, map);
 const perf = new PerformanceMonitor();
 const buildingScaler = new BuildingScaleAdjuster();
 const cullFrustum = new THREE.Frustum();
@@ -96,8 +115,6 @@ let position = { ...START };
 let running = false;
 let completed = false;
 let drivingView = true;
-/** Chase distance remembered while in overhead mode (Task 7.6). */
-let savedDriveZoom = DEFAULT_DRIVE_ZOOM;
 /** Overhead map zoom remembered while in drive mode (Task 7.6). */
 let savedMapZoom = MAP_MODE_ZOOM;
 /** Last vehicle position the overhead map auto-followed to. */
@@ -256,7 +273,10 @@ function updateFieldOfView() {
 
 /**
  * Map gestures must never fight the auto-following camera (Task 7.7).
- * In drive mode every map gesture is off; in overhead mode pan, pinch and
+ * In drive mode every map gesture is off - drag pan, right-drag
+ * orbit/pitch, box zoom, double-click zoom, pinch, touch pitch, scroll
+ * zoom and keyboard - so the cursor cannot affect the locked POV at all.
+ * In overhead mode pan, pinch and
  * double-click zoom are the map's own controls (Task 7.6), while the map
  * still recenters on the vehicle as it moves. Keyboard stays off in both.
  */
@@ -307,11 +327,10 @@ function reset() {
     drive.heading = snapped.angle;
     onRoad = true;
   }
-  // Restart resets the chase distance, but the overhead map keeps the zoom
-  // the player chose for it (Task 7.6).
+  // The chase distance is locked; the overhead map keeps the zoom the
+  // player chose for it (Task 7.6).
   if (!drivingView) savedMapZoom = map.getZoom();
-  savedDriveZoom = DEFAULT_DRIVE_ZOOM;
-  zoomManager.setZoom(savedDriveZoom);
+  zoomManager.setZoom(DEFAULT_DRIVE_ZOOM);
   cameraController.reset(position, drive.heading);
   // A route re-plan started before the restart must not land afterwards.
   routeRefetchId++;
@@ -329,8 +348,8 @@ function reset() {
 
 /**
  * Task 5.4 / 7.6: toggle between the chase camera and the overhead 2D map
- * (V key or the on-screen button). Each mode keeps its own zoom: the chase
- * distance and the map zoom are saved on exit and restored on entry.
+ * (V key or the on-screen button). The chase framing is locked; only the
+ * overhead map zoom is saved on exit and restored on entry.
  * Route line, destination marker, HUD and driving controls are untouched.
  */
 function setDrivingView(enabled: boolean) {
@@ -339,15 +358,13 @@ function setDrivingView(enabled: boolean) {
     savedMapZoom = map.getZoom();
     drivingView = true;
     syncMapInteractions();
-    zoomManager.setZoom(savedDriveZoom);
+    zoomManager.setZoom(DEFAULT_DRIVE_ZOOM);
     cameraController.reset(position, drive.heading);
     // FOV first, so the camera's zoom math uses the chase FOV immediately.
     applyCurrentView();
     hud.setMode('drive');
     streetToggleEl.firstChild!.textContent = '2D MAP ';
   } else {
-    // Save the target distance so a wheel zoom still in flight is not lost.
-    savedDriveZoom = zoomManager.getTargetZoom();
     drivingView = false;
     syncMapInteractions();
     applyCurrentView();
@@ -564,11 +581,12 @@ streetToggleEl.addEventListener('click', () => {
   streetToggleEl.blur();
 });
 
-// Smooth continuous zoom with the scroll wheel (Requirement 1.1).
-// In 2D map mode the wheel zooms the map directly.
+// Scroll wheel: in drive mode it must NOT touch the locked chase POV
+// (swallow it so the page cannot scroll either); in 2D map mode it zooms
+// the map directly.
 map.getCanvas().addEventListener('wheel', (event) => {
   if (drivingView) {
-    zoomManager.handleWheelEvent(event);
+    event.preventDefault();
   } else {
     event.preventDefault();
     const next = Math.min(map.getMaxZoom(), Math.max(map.getMinZoom(), map.getZoom() - event.deltaY * 0.004));
@@ -576,6 +594,11 @@ map.getCanvas().addEventListener('wheel', (event) => {
     map.jumpTo({ zoom: next });
   }
 }, { passive: false });
+// Right-click in drive mode: no orbit (dragRotate is off) and no menu
+// popping over the game. The 2D map keeps its normal context menu.
+map.getCanvas().addEventListener('contextmenu', (event) => {
+  if (drivingView) event.preventDefault();
+});
 
 // Remember overhead zoom however it changed (wheel, +/- buttons, pinch,
 // double-click) so it survives a round trip to drive mode (Task 7.6).

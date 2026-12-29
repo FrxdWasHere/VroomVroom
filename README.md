@@ -30,24 +30,25 @@ dependencies if needed and starts the dev server.
 | **W** / **↑** | Accelerate |
 | **S** / **↓** | Brake, then reverse |
 | **A** / **D** or **←** / **→** | Steer (steering only — the camera auto-follows the car) |
-| **Scroll wheel** | Zoom: chase-camera distance in 3D drive view, map zoom in 2D map view |
+| **Scroll wheel** | Map zoom in 2D map view only — in 3D drive view the chase POV is locked and the cursor/wheel cannot move it |
 | **V** or the **2D MAP / 3D DRIVE** button | Toggle between chase camera and overhead 2D map |
 | **R** (or **Drive again** after arriving) | Restart the run |
 
 In the overhead 2D map you also get the map's own controls: drag to pan
 (while stationary — the map recenters on the car as it moves), scroll,
-pinch, double-click, or the **+ / −** buttons to zoom. Each view remembers
-its own zoom, so switching back and forth does not reset either one.
-Restarting resets the chase-camera distance but keeps your 2D map zoom.
+pinch, double-click, or the **+ / −** buttons to zoom. The 2D map remembers
+its zoom across mode switches; the 3D chase framing is fixed (11 m behind,
+3.6 m high, 14 m look-ahead) and no mouse drag, right-drag orbit, wheel, or
+pinch can change it — only the car's position and heading move the camera.
 
 There are no touch driving controls; a keyboard is required to drive.
 
 ## Features
 
-- **Chase camera** that smoothly auto-follows the car's position and heading
-  with look-ahead, obstacle-aware pitch, and a 68° horizontal field of view
-  (kept within 60–75° at any window size). Smooth scroll-wheel zoom from
-  close street view to a wide area view.
+- **Locked low chase camera** (11 m behind, 3.6 m high, 14 m look-ahead,
+  near-horizon pitch) that smoothly auto-follows only the car's position
+  and heading, with a 68° horizontal field of view (kept within 60–75° at
+  any window size). The cursor cannot orbit, pitch, pan, or zoom it.
 - **Overhead 2D map** preserved as a separate mode (V key or button), north-up,
   with its own remembered zoom and map controls.
 - **3D city**: extruded buildings scaled to driving-friendly heights, 3D road
