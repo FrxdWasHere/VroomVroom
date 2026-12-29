@@ -21,6 +21,8 @@ export interface MinimapData {
   routeProgress: number;
   destination: GeoPoint;
   rangeMeters?: number;
+  /** North-up overview instead of heading-up (route preview). */
+  northUp?: boolean;
 }
 
 const DEFAULT_RANGE = 170;
@@ -120,7 +122,8 @@ export class MinimapRenderer {
     const radius = size / 2 - 2;
     const range = clampRange(data.rangeMeters);
     const scale = radius / range;
-    const heading = Number.isFinite(data.heading) ? data.heading : 0;
+    const vehicleHeading = Number.isFinite(data.heading) ? data.heading : 0;
+    const heading = data.northUp ? 0 : vehicleHeading;
     const sinH = Math.sin(heading);
     const cosH = Math.cos(heading);
     const latScale = METERS_PER_DEGREE_LAT * Math.cos((data.position.lat * Math.PI) / 180);
@@ -281,6 +284,10 @@ export class MinimapRenderer {
 
     // Player arrow at the center (always points up = direction of travel).
     const arrow = size * 0.045;
+    ctx.save();
+    ctx.translate(centerX, centerY);
+    if (data.northUp) ctx.rotate(vehicleHeading);
+    ctx.translate(-centerX, -centerY);
     ctx.fillStyle = '#ffffff';
     ctx.strokeStyle = INK;
     ctx.lineWidth = 1.5;
@@ -292,6 +299,7 @@ export class MinimapRenderer {
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
+    ctx.restore();
 
     // North badge on the rim.
     const badgeR = radius - 12;

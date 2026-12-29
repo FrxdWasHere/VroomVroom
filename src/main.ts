@@ -8,7 +8,7 @@ import { RoadManager } from './road/RoadManager';
 import { ROAD_THICKNESS } from './road/RoadGeometryGenerator';
 import { PerformanceMonitor } from './utils/PerformanceMonitor';
 import { metersBetween, movePoint, type GeoPoint } from './utils/CoordinateConverter';
-import { createDriveState, stepDrive, computeDrivetrain, rightLaneOffsetMeters, alignHeadingToRoad } from './vehicle/DriveModel';
+import { createDriveState, stepDrive, computeDrivetrain, rightLaneOffsetMeters, alignHeadingToRoad, laneAssistSteer } from './vehicle/DriveModel';
 import { createVehicle, updateVehicleVisual } from './vehicle/VehicleModel';
 import { RouteNavigation } from './navigation/RouteNavigation';
 import { Hud, type HudTone } from './hud/Hud';
@@ -24,7 +24,7 @@ const CHASE_HORIZONTAL_FOV = 68;
 /** MapLibre's default vertical FOV, restored for the overhead 2D map. */
 const MAP_VERTICAL_FOV = 36.87;
 /** Default chase-camera distance in meters (also restored on restart). */
-const DEFAULT_DRIVE_ZOOM = 25;
+const DEFAULT_DRIVE_ZOOM = 11;
 /** Zoom the overhead 2D map starts at; afterwards it keeps its own zoom. */
 const MAP_MODE_ZOOM = 16.3;
 
@@ -33,7 +33,7 @@ const map = new maplibregl.Map({
   style: 'https://tiles.openfreemap.org/styles/liberty',
   center: [START.lng, START.lat],
   zoom: 20,
-  pitch: 15,
+  pitch: 82, // low chase POV; MapLibre pitch 0 would be top-down
   bearing: 0,
   attributionControl: false,
   dragRotate: false,
@@ -42,7 +42,7 @@ const map = new maplibregl.Map({
   keyboard: false,
   maxZoom: 24,
   minZoom: 10,
-  maxPitch: 60,
+  maxPitch: 85,
   // Wheel zoom is handled manually below: chase distance in drive mode,
   // map zoom in overhead mode.
   scrollZoom: false,
@@ -88,6 +88,8 @@ const cullFrustum = new THREE.Frustum();
 const navigation = new RouteNavigation();
 const hud = new Hud();
 const minimap = new MinimapRenderer(document.querySelector<HTMLCanvasElement>('#minimap')!);
+const turnPreview = new MinimapRenderer(document.querySelector<HTMLCanvasElement>('#turn-preview')!);
+const routePreview = new MinimapRenderer(document.querySelector<HTMLCanvasElement>('#route-preview')!);
 
 const drive = createDriveState();
 let position = { ...START };
@@ -365,17 +367,39 @@ function driveVehicle(dt: number) {
     (keys.has('d') || keys.has('arrowright') ? 1 : 0) -
     (keys.has('a') || keys.has('arrowleft') ? 1 : 0);
 
-  const appliedDt = stepDrive(drive, { accelerate, brake, steer, onRoad }, dt);
+  // Lane-keeping assist (real driving-game feel): when the driver is not
+  // steering, gently steer toward the lane ahead; manual A/D always wins.
+  let effectiveSteer = steer;
+  if (steer === 0 && Math.abs(drive.speed) > 1) {
+    const lane = snapToRoad(position, drive.heading);
+    if (lane && lane.distance < 8) {
+      const east = (lane.point.lng - position.lng) * 111320 * Math.cos((position.lat * Math.PI) / 180);
+      const north = (lane.point.lat - position.lat) * 111320;
+      const lateralRight = east * Math.cos(drive.heading) - north * Math.sin(drive.heading);
+      const headingErr = Math.atan2(Math.sin(lane.angle - drive.heading), Math.cos(lane.angle - drive.heading));
+      effectiveSteer = laneAssistSteer(lateralRight, headingErr, drive.speed);
+    }
+  }
+  const appliedDt = stepDrive(drive, { accelerate, brake, steer: effectiveSteer, onRoad }, dt);
 
   const proposed = movePoint(position, drive.heading, drive.speed * appliedDt);
   const snapped = snapToRoad(proposed, drive.heading);
   if (snapped && snapped.distance < 8) {
-    position = snapped.point;
+    // Fluid lane capture: ease toward the lane point instead of teleporting
+    // onto it every frame (the old hard snap made turns feel on-rails/jerky,
+    // especially when the nearest segment switched at intersections).
+    // Stronger pull when far from the lane or barely steering; weaker while
+    // the driver is actively steering so A/D visibly moves the car.
+    const steeringHard = Math.abs(steer) > 0;
+    const pullRate = steeringHard ? 1.2 : 2.6;
+    const blend = 1 - Math.exp(-pullRate * appliedDt);
+    position = {
+      lng: proposed.lng + (snapped.point.lng - proposed.lng) * blend,
+      lat: proposed.lat + (snapped.point.lat - proposed.lat) * blend,
+    };
     onRoad = true;
-    // Keep the nose aligned with the lane it is railed to (rate-limited so
-    // intersections do not snap-pop the heading).
     if (Math.abs(drive.speed) > 0.5) {
-      drive.heading = alignHeadingToRoad(drive.heading, snapped.angle, 1.8 * appliedDt);
+      drive.heading = alignHeadingToRoad(drive.heading, snapped.angle, 0.55 * appliedDt);
     }
   } else {
     position = proposed;
@@ -444,14 +468,17 @@ function updateDriveHud(dt: number) {
   minimapTimer += dt;
   if (drivingView && minimapTimer >= 0.05) {
     minimapTimer = 0;
-    minimap.render({
+    const mapData = {
       position,
       heading: drive.heading,
       roads,
       route: routeCoords,
       routeProgress: navigation.getProgressIndex(),
       destination: DESTINATION,
-    });
+    };
+    minimap.render(mapData);
+    turnPreview.render({ ...mapData, rangeMeters: 70 });
+    routePreview.render({ ...mapData, rangeMeters: 800, northUp: true });
   }
 }
 

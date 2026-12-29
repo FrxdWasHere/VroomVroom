@@ -70,6 +70,12 @@ html, body, #app, #map { width: 100%; height: 100%; margin: 0; overflow: hidden;
 #minimap { display: block; width: 100%; height: 100%; }
 .minimap-label { position: absolute; left: 50%; bottom: 11px; transform: translateX(-50%); padding: 2px 8px; border-radius: 99px; color: var(--text-dim); background: rgba(5, 11, 19, 0.78); font-size: 8.5px; font-weight: 800; letter-spacing: .18em; white-space: nowrap; }
 
+/* Navigation side-map previews (turn close-up + route overview) */
+.side-maps { position: absolute; top: calc(var(--edge-top) + 258px); right: var(--edge-right); width: 190px; display: grid; gap: 10px; }
+.side-map { position: relative; height: 118px; border-radius: 14px; border: 1px solid var(--panel-line); background: rgba(6,14,24,.9); overflow: hidden; box-shadow: 0 12px 32px rgba(0,0,0,.45); }
+.side-map canvas { display: block; width: 100%; height: 100%; }
+.side-map span { position: absolute; left: 8px; bottom: 7px; padding: 2px 7px; border-radius: 99px; color: var(--text-dim); background: rgba(5,11,19,.78); font-size: 8px; font-weight: 800; letter-spacing: .16em; }
+
 /* Route card */
 .mission-card { position: absolute; left: var(--edge-left); bottom: var(--edge-bottom); width: min(304px, calc(100vw - 48px)); padding: 14px 18px 16px; border-radius: 14px; }
 .mission-card::before, .nav-banner::before { content: ""; position: absolute; top: -1px; left: 14px; width: 34px; height: 3px; border-radius: 0 0 3px 3px; background: var(--accent); transform: skewX(-24deg); }
@@ -150,6 +156,7 @@ kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; 
    brand, mode toggle, route card and status stay for orientation. */
 .mode-map .cluster,
 .mode-map .minimap-panel,
+.mode-map .side-maps,
 .mode-map .nav-banner,
 .mode-map .controls { display: none; }
 .mode-map .maplibregl-ctrl-group { display: block; }
@@ -171,6 +178,7 @@ kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; 
   }
   .minimap-panel { width: 142px; height: 142px; top: calc(var(--edge-top) + 48px); }
   .minimap-label { display: none; }
+  .side-maps { display: none; }
   .nav-banner { top: calc(var(--edge-top) + 48px); left: var(--edge-left); transform: none; min-width: 0; max-width: calc(100vw - 190px); padding: 9px 14px 10px 9px; gap: 10px; }
   .nav-icon { width: 38px; height: 38px; border-radius: 9px; }
   .nav-icon svg { width: 22px; height: 22px; }
@@ -210,6 +218,7 @@ kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; 
   .controls { display: none; }
   .minimap-panel { width: 132px; height: 132px; }
   .minimap-label { display: none; }
+  .side-maps { display: none; }
   .tacho { width: 138px; height: 138px; }
   .speed-value { font-size: 42px; }
   .rpm-value { display: none; }

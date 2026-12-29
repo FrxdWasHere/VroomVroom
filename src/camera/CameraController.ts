@@ -2,12 +2,15 @@
  * CameraController - Third-person chase camera for the driving game.
  *
  * Implements Requirements 3.1 - 3.7 and Tasks 7.1 / 7.7:
- * - 3.1 Default distance 25m, height 8m
+ * - Low racing chase cam: 11m behind, 3.6m high, 14m look-ahead.
+ *   MapLibre pitch 0 is top-down and ~80 is near-horizon, so the pose
+ *   pitch sent to MapLibre is 90 minus the camera depression angle.
+ *   (Passing the depression angle itself was the top-down bug.)
  * - 3.2 Smoothly follows the vehicle
  * - 3.3 Heading aligned within 2 degrees
  * - 3.4 Damping factor 0.15
- * - 3.5 Look-ahead of 10m
- * - 3.6 Pitch kept between 10 and 20 degrees downward (normal driving)
+ * - 3.5 Look-ahead of 14m
+ * - 3.6 Depression kept between 6 and 18 degrees (MapLibre pitch 72-84)
  * - 3.7 Obstacle avoidance to keep line of sight. This is the one case
  *       where pitch may rise above 20 degrees (capped at
  *       MAX_OBSTACLE_PITCH): with the zoom distance fixed (Task 7.1) the
@@ -41,12 +44,9 @@ export interface CameraConfig {
   lookAheadDistance: number;
   dampingFactor: number;
   /**
-   * Nominal pitch from the design document (15 degrees). The actual pitch
-   * is derived from height / (distance + look-ahead) so that the 25m / 8m /
-   * 10m geometry of Requirements 3.1 + 3.5 holds exactly (atan(8/35) =
-   * 12.87 degrees at the default zoom); the three numbers cannot all hold
-   * with a forced 15 degree pitch. Kept for config compatibility and
-   * clamped into [minPitchAngle, maxPitchAngle].
+   * Nominal depression angle (degrees below horizontal). Actual depression
+   * derives from height / (distance + look-ahead): atan(3.6/25) = 8.2 deg
+   * by default, i.e. MapLibre pitch 81.8 - low behind the car, horizon up.
    */
   pitchAngle: number;
   minPitchAngle: number;
@@ -73,22 +73,23 @@ export interface CameraPose {
 }
 
 export interface ChaseGeometry {
-  pitch: number;            // degrees downward
+  pitch: number;            // depression, degrees below horizontal
+  mapPitch: number;         // MapLibre pitch = 90 - depression (0=top-down)
   cameraToCenter: number;   // meters from camera to look-at point
   horizontalBehind: number; // meters behind the vehicle
   height: number;           // camera height in meters
 }
 
 const DEFAULT_CONFIG: CameraConfig = {
-  defaultDistance: 25,
+  defaultDistance: 11,
   minDistance: 5,
   maxDistance: 500,
-  height: 8,
-  lookAheadDistance: 10,
+  height: 3.6,
+  lookAheadDistance: 14,
   dampingFactor: 0.15,
-  pitchAngle: 15,
-  minPitchAngle: 10,
-  maxPitchAngle: 20,
+  pitchAngle: 8.2,
+  minPitchAngle: 6,
+  maxPitchAngle: 18,
   maxObstacleHeight: 48,
   obstacleClearance: 2,
 };
@@ -116,7 +117,7 @@ const MAX_HEADING_RATE = 2.5;
 const MAX_CENTER_SPEED = 45;
 const METERS_PER_DEGREE_LAT = 111_320;
 
-/** Highest pitch used when a building blocks the view (normal range is 10-20). */
+/** Highest depression used when a building blocks the view (normal 6-18). */
 export const MAX_OBSTACLE_PITCH = 45;
 
 function clamp(value: number, min: number, max: number): number {
@@ -285,6 +286,7 @@ export function computeChaseGeometry(
   const pitchRad = pitch * DEG_TO_RAD;
   return {
     pitch,
+    mapPitch: 90 - pitch,
     cameraToCenter: separation / Math.cos(pitchRad),
     horizontalBehind: Math.max(0, separation - safeLookAhead),
     height: cameraHeight,
@@ -501,11 +503,11 @@ export class CameraController {
       this.targetObstacleHeight = this.config.height;
     }
 
-    let pitch = baseGeometry.pitch;
+    let depression = baseGeometry.pitch;
     if (this.smoothedObstacleHeight > this.config.height + 0.5) {
-      pitch = obstaclePitch(pitch, baseGeometry.cameraToCenter, this.smoothedObstacleHeight);
+      depression = obstaclePitch(depression, baseGeometry.cameraToCenter, this.smoothedObstacleHeight);
     }
-    const pitchRad = pitch * DEG_TO_RAD;
+    const pitchRad = depression * DEG_TO_RAD;
     const cameraToCenter = baseGeometry.cameraToCenter;
     const cameraHeight = cameraToCenter * Math.sin(pitchRad);
     const horizontalAhead = cameraToCenter * Math.cos(pitchRad);
@@ -531,7 +533,7 @@ export class CameraController {
     this.pose = {
       center: { ...center },
       bearing: wrapDegrees(this.smoothedHeading * RAD_TO_DEG),
-      pitch,
+      pitch: 90 - depression, // MapLibre: 0 top-down, ~82 low chase/horizon
       zoom,
       height: cameraHeight,
       distance: zoomDistance,
