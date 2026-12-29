@@ -8,7 +8,7 @@ import { RoadManager } from './road/RoadManager';
 import { ROAD_THICKNESS } from './road/RoadGeometryGenerator';
 import { PerformanceMonitor } from './utils/PerformanceMonitor';
 import { metersBetween, movePoint, type GeoPoint } from './utils/CoordinateConverter';
-import { createDriveState, stepDrive, computeDrivetrain, rightLaneOffsetMeters, alignHeadingToRoad } from './vehicle/DriveModel';
+import { createDriveState, stepDrive, computeDrivetrain, rightLaneOffsetMeters, alignHeadingToRoad, laneAssistSteer } from './vehicle/DriveModel';
 import { createVehicle, updateVehicleVisual } from './vehicle/VehicleModel';
 import { RouteNavigation } from './navigation/RouteNavigation';
 import { Hud, type HudTone } from './hud/Hud';
@@ -88,6 +88,8 @@ const cullFrustum = new THREE.Frustum();
 const navigation = new RouteNavigation();
 const hud = new Hud();
 const minimap = new MinimapRenderer(document.querySelector<HTMLCanvasElement>('#minimap')!);
+const turnPreview = new MinimapRenderer(document.querySelector<HTMLCanvasElement>('#turn-preview')!);
+const routePreview = new MinimapRenderer(document.querySelector<HTMLCanvasElement>('#route-preview')!);
 
 const drive = createDriveState();
 let position = { ...START };
@@ -365,7 +367,20 @@ function driveVehicle(dt: number) {
     (keys.has('d') || keys.has('arrowright') ? 1 : 0) -
     (keys.has('a') || keys.has('arrowleft') ? 1 : 0);
 
-  const appliedDt = stepDrive(drive, { accelerate, brake, steer, onRoad }, dt);
+  // Lane-keeping assist (real driving-game feel): when the driver is not
+  // steering, gently steer toward the lane ahead; manual A/D always wins.
+  let effectiveSteer = steer;
+  if (steer === 0 && Math.abs(drive.speed) > 1) {
+    const lane = snapToRoad(position, drive.heading);
+    if (lane && lane.distance < 8) {
+      const east = (lane.point.lng - position.lng) * 111320 * Math.cos((position.lat * Math.PI) / 180);
+      const north = (lane.point.lat - position.lat) * 111320;
+      const lateralRight = east * Math.cos(drive.heading) - north * Math.sin(drive.heading);
+      const headingErr = Math.atan2(Math.sin(lane.angle - drive.heading), Math.cos(lane.angle - drive.heading));
+      effectiveSteer = laneAssistSteer(lateralRight, headingErr, drive.speed);
+    }
+  }
+  const appliedDt = stepDrive(drive, { accelerate, brake, steer: effectiveSteer, onRoad }, dt);
 
   const proposed = movePoint(position, drive.heading, drive.speed * appliedDt);
   const snapped = snapToRoad(proposed, drive.heading);
@@ -376,7 +391,7 @@ function driveVehicle(dt: number) {
     // Stronger pull when far from the lane or barely steering; weaker while
     // the driver is actively steering so A/D visibly moves the car.
     const steeringHard = Math.abs(steer) > 0;
-    const pullRate = steeringHard ? 2.2 : 4.5;
+    const pullRate = steeringHard ? 1.2 : 2.6;
     const blend = 1 - Math.exp(-pullRate * appliedDt);
     position = {
       lng: proposed.lng + (snapped.point.lng - proposed.lng) * blend,
@@ -453,14 +468,17 @@ function updateDriveHud(dt: number) {
   minimapTimer += dt;
   if (drivingView && minimapTimer >= 0.05) {
     minimapTimer = 0;
-    minimap.render({
+    const mapData = {
       position,
       heading: drive.heading,
       roads,
       route: routeCoords,
       routeProgress: navigation.getProgressIndex(),
       destination: DESTINATION,
-    });
+    };
+    minimap.render(mapData);
+    turnPreview.render({ ...mapData, rangeMeters: 70 });
+    routePreview.render({ ...mapData, rangeMeters: 800, northUp: true });
   }
 }
 

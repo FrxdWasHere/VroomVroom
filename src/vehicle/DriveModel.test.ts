@@ -7,6 +7,7 @@ import {
   GEAR_TOP_KMH,
   rightLaneOffsetMeters,
   steerInputFromKeys,
+  laneAssistSteer,
   steerLimitForSpeed,
   stepDrive,
   type DriveInput,
@@ -264,5 +265,15 @@ describe('fluid turning', () => {
     expect(maxJerk).toBeLessThan(0.08); // rad/s change per frame, progressive
     expect(Math.abs(s.yawRate)).toBeLessThan(0.05); // settles straight again
     expect(Math.abs(s.steerAngle)).toBeLessThan(0.05);
+  });
+});
+
+describe('lane assist', () => {
+  it('steers toward lane, zero at standstill, bounded', () => {
+    expect(laneAssistSteer(2,0,0)).toBe(0);
+    expect(laneAssistSteer(2,0,15)).toBeGreaterThan(0);
+    expect(laneAssistSteer(-2,0,15)).toBeLessThan(0);
+    expect(Math.abs(laneAssistSteer(50,1,30))).toBeLessThanOrEqual(0.65);
+    expect(laneAssistSteer(0,0,15)).toBe(0);
   });
 });

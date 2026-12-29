@@ -361,3 +361,21 @@ export function computeDrivetrain(
   const launchRpm = IDLE_RPM + pedal * 2400 * clamp(1 - kmh / 3, 0, 1);
   return info(String(gearIndex + 1), Math.max(ratioRpm, launchRpm, IDLE_RPM));
 }
+
+/**
+ * Lane-keeping assist steer (-1..1) like a real driving game: pure-pursuit
+ * toward a point in the lane ahead. lateralErrorMeters > 0 means the lane
+ * center is to the car's right; headingErrorRad > 0 means the road bends
+ * right of the nose. Returns 0 at a standstill (assist never spins the car
+ * or swings the camera), and fades with speed so it guides rather than rails.
+ */
+export function laneAssistSteer(lateralErrorMeters: number, headingErrorRad: number, speedMs: number): number {
+  const speed = Math.abs(finiteOr(speedMs, 0));
+  if (speed < 1) return 0;
+  const lateral = finiteOr(lateralErrorMeters, 0);
+  const headingErr = wrapAngle(finiteOr(headingErrorRad, 0));
+  const lookahead = 6 + speed * 0.55; // meters, grows with speed
+  const pursuit = Math.atan2(lateral, lookahead);
+  const gain = speed < 8 ? 2.4 : speed < 20 ? 1.9 : 1.5;
+  return clamp((pursuit + headingErr * 0.55) * gain, -0.65, 0.65);
+}
