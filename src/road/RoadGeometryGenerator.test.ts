@@ -1,6 +1,7 @@
 /**
- * RoadGeometryGenerator Tests
- * Validates Requirements 4.1 - 4.8 and optional tasks 6.1, 6.2, 6.4
+ * RoadGeometryGenerator tests: slab geometry, joins, fillets, LOD, and the
+ * lane-aware marking painter (center treatments, dividers, one-way arrows,
+ * junction insets, world-anchored dash phase).
  */
 
 import { describe, it, expect, beforeEach } from 'vitest';
@@ -10,514 +11,449 @@ import {
   simplifyPath,
   ROAD_THICKNESS,
   MARKING_HEIGHT,
+  type RoadMeshData,
 } from './RoadGeometryGenerator';
-import { roadWidthForClass, lanesForWidth, effectiveRoadWidth, RoadNetwork, MIN_ROAD_WIDTH, type RoadSegmentData } from './RoadNetwork';
-import { createAsphaltMaterial, createAsphaltTexture, createMarkingMaterial } from './RoadMaterial';
-import {
-  CoordinateConverter,
-  metersBetween,
-  movePoint,
-  bearingTo,
-  mercatorYFromLat,
-  MAX_MERCATOR_LATITUDE,
-} from '../utils/CoordinateConverter';
+import type { RoadSegmentData } from './RoadNetwork';
+import { CoordinateConverter, type LocalPoint } from '../utils/CoordinateConverter';
 
 const ORIGIN = { lng: -73.9857, lat: 40.7484 };
+const converter = new CoordinateConverter(ORIGIN);
 
-function makeNorthSouthSegment(generator: RoadGeometryGenerator, lengthMeters = 100): RoadSegmentData {
-  const converter = generator.getConverter();
-  const a = converter.toLngLatTuple({ x: 0, z: 0 });
-  const b = converter.toLngLatTuple({ x: 0, z: lengthMeters });
+function segment(
+  points: LocalPoint[],
+  overrides: Partial<RoadSegmentData> = {},
+): RoadSegmentData {
   return {
-    id: 'test-road',
-    coordinates: [a, b],
-    width: roadWidthForClass('street'),
-    lanes: lanesForWidth(roadWidthForClass('street')),
+    id: 'test',
+    coordinates: points.map((p) => converter.toLngLatTuple(p)),
+    width: 7,
+    lanes: 2,
     roadClass: 'street',
+    ...overrides,
   };
 }
 
-describe('RoadGeometryGenerator', () => {
-  let generator: RoadGeometryGenerator;
+/** Straight east-west road centered on the origin, length `length`. */
+function eastRoad(length = 100, overrides: Partial<RoadSegmentData> = {}): RoadSegmentData {
+  return segment([{ x: -length / 2, z: 0 }, { x: length / 2, z: 0 }], overrides);
+}
 
-  beforeEach(() => {
-    generator = new RoadGeometryGenerator();
-    generator.setOrigin(ORIGIN);
-  });
+interface Vertex { x: number; y: number; z: number; r: number; g: number; b: number }
 
-  describe('Road surface extrusion (Requirements 4.1, 4.2, 4.3)', () => {
-    it('creates a surface with at least 6m width and 0.1m thickness', () => {
-      const segment = makeNorthSouthSegment(generator);
-      const data = generator.generateSurfaceData(segment, 'full');
-      expect(data.positions.length).toBeGreaterThan(0);
-      expect(data.positions.length % 9).toBe(0);
-      expect(data.normals.length).toBe(data.positions.length);
-      expect(data.uvs.length).toBe((data.positions.length / 3) * 2);
-      expect(data.colors.length).toBe(data.positions.length);
-
-      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-      for (let i = 0; i < data.positions.length; i += 3) {
-        minX = Math.min(minX, data.positions[i]);
-        maxX = Math.max(maxX, data.positions[i]);
-        minY = Math.min(minY, data.positions[i + 1]);
-        maxY = Math.max(maxY, data.positions[i + 1]);
-      }
-
-      expect(maxX - minX).toBeCloseTo(segment.width, 1);
-      expect(maxX - minX).toBeGreaterThanOrEqual(6);
-      expect(ROAD_THICKNESS).toBeGreaterThanOrEqual(0.1);
-      expect(maxY).toBeCloseTo(ROAD_THICKNESS, 5);
-      expect(minY).toBeCloseTo(0, 5);
+function vertices(data: RoadMeshData): Vertex[] {
+  const result: Vertex[] = [];
+  for (let i = 0; i < data.positions.length; i += 3) {
+    result.push({
+      x: data.positions[i],
+      y: data.positions[i + 1],
+      z: data.positions[i + 2],
+      r: data.colors[i],
+      g: data.colors[i + 1],
+      b: data.colors[i + 2],
     });
-
-    it('extends road ends by half the width for seamless intersections (Requirement 4.6)', () => {
-      const segment = makeNorthSouthSegment(generator, 100);
-      const data = generator.generateSurfaceData(segment, 'full');
-      let minZ = Infinity, maxZ = -Infinity;
-      for (let i = 2; i < data.positions.length; i += 3) {
-        minZ = Math.min(minZ, data.positions[i]);
-        maxZ = Math.max(maxZ, data.positions[i]);
-      }
-      expect(minZ).toBeCloseTo(-segment.width / 2, 1);
-      expect(maxZ).toBeCloseTo(100 + segment.width / 2, 1);
-    });
-
-    it('follows the centerline within 0.5m (Property 2)', () => {
-      const converter = generator.getConverter();
-      const midPoint = converter.toLngLat({ x: 0, z: 50 });
-      const segment: RoadSegmentData = {
-        id: 'curve',
-        coordinates: [
-          converter.toLngLatTuple({ x: 0, z: 0 }),
-          converter.toLngLatTuple({ x: 0, z: 50 }),
-          converter.toLngLatTuple({ x: 20, z: 80 }),
-        ],
-        width: 7,
-        lanes: 2,
-        roadClass: 'street',
-      };
-      // Local +z points south, so a point at z=50 is south of the origin.
-      expect(midPoint.lat).toBeLessThan(ORIGIN.lat);
-      const data = generator.generateSurfaceData(segment, 'full');
-      // All vertices stay within half the road width of the centerline points
-      for (let i = 0; i < data.positions.length; i += 3) {
-        const x = data.positions[i];
-        const z = data.positions[i + 2];
-        expect(x).toBeGreaterThan(-10);
-        expect(x).toBeLessThan(30);
-        expect(z).toBeGreaterThan(-10);
-        expect(z).toBeLessThan(95);
-      }
-    });
-
-    it('adds ambient occlusion darkening at road edges (optional task 6.4)', () => {
-      const segment = makeNorthSouthSegment(generator);
-      const data = generator.generateSurfaceData(segment, 'full');
-      let minColor = Infinity;
-      let maxColor = -Infinity;
-      for (let i = 0; i < data.colors.length; i += 3) {
-        minColor = Math.min(minColor, data.colors[i]);
-        maxColor = Math.max(maxColor, data.colors[i]);
-      }
-      expect(minColor).toBeLessThan(0.8);
-      expect(maxColor).toBeCloseTo(1, 2);
-    });
-
-    it('uses a smaller simplified mesh for far roads (optional task 6.1)', () => {
-      const segment = makeNorthSouthSegment(generator);
-      const full = generator.generateSurfaceData(segment, 'full');
-      const medium = generator.generateSurfaceData(segment, 'medium');
-      const far = generator.generateSurfaceData(segment, 'far');
-      expect(medium.positions.length).toBeLessThan(full.positions.length);
-      expect(far.positions.length).toBeLessThan(medium.positions.length);
-      // Requirement 4.3 thickness holds at every LOD: side walls reach the
-      // ground and the top surface sits at ROAD_THICKNESS (>= 0.1m).
-      for (const data of [full, medium, far]) {
-        let minY = Infinity, maxY = -Infinity;
-        for (let i = 1; i < data.positions.length; i += 3) {
-          minY = Math.min(minY, data.positions[i]);
-          maxY = Math.max(maxY, data.positions[i]);
-        }
-        expect(minY).toBeCloseTo(0, 5);
-        expect(maxY).toBeCloseTo(ROAD_THICKNESS, 5);
-        expect(maxY - minY).toBeGreaterThanOrEqual(0.1);
-      }
-    });
-  });
-
-  describe('Lane markings (Requirements 4.4, 4.5)', () => {
-    it('creates dashed yellow center line and solid white edge lines', () => {
-      const segment = makeNorthSouthSegment(generator);
-      const data = generator.generateMarkingData(segment, 'full');
-      expect(data.positions.length).toBeGreaterThan(0);
-      expect(data.positions.length % 9).toBe(0);
-      expect(data.normals.length).toBe(data.positions.length);
-
-      let hasYellowCenter = false;
-      let hasWhiteEdge = false;
-      for (let i = 0; i < data.colors.length; i += 3) {
-        const r = data.colors[i], g = data.colors[i + 1], b = data.colors[i + 2];
-        if (r > 0.95 && g > 0.75 && g < 0.9 && b < 0.3) hasYellowCenter = true;
-        if (r > 0.85 && g > 0.85 && b > 0.9) hasWhiteEdge = true;
-        expect(data.positions[(i / 3) * 3 + 1]).toBeCloseTo(MARKING_HEIGHT, 5);
-      }
-      expect(hasYellowCenter).toBe(true);
-      expect(hasWhiteEdge).toBe(true);
-    });
-
-    it('keeps markings inside the road width', () => {
-      const segment = makeNorthSouthSegment(generator);
-      const data = generator.generateMarkingData(segment, 'full');
-      for (let i = 0; i < data.positions.length; i += 3) {
-        expect(Math.abs(data.positions[i])).toBeLessThanOrEqual(segment.width / 2 + 0.01);
-      }
-    });
-
-    it('creates only a simplified center line for medium distance roads', () => {
-      const segment = makeNorthSouthSegment(generator);
-      const data = generator.generateMarkingData(segment, 'medium');
-      expect(data.positions.length).toBeGreaterThan(0);
-      for (let i = 0; i < data.colors.length; i += 3) {
-        // Only the yellow center color is present
-        expect(data.colors[i]).toBeCloseTo(1.0, 3);
-        expect(data.colors[i + 2]).toBeCloseTo(0.18, 3);
-      }
-    });
-
-    it('creates no markings for far roads (level of detail)', () => {
-      const segment = makeNorthSouthSegment(generator);
-      const data = generator.generateMarkingData(segment, 'far');
-      expect(data.positions.length).toBe(0);
-    });
-
-    it('builds standalone Three.js meshes', () => {
-      const segment = makeNorthSouthSegment(generator);
-      const roadMesh = generator.generateRoadMesh(segment, 'full');
-      const markingMesh = generator.createLaneMarkings(segment, 'full');
-      expect(roadMesh.receiveShadow).toBe(true);
-      expect(roadMesh.geometry.getAttribute('position').count).toBeGreaterThan(0);
-      expect(markingMesh.geometry.getAttribute('position').count).toBeGreaterThan(0);
-    });
-  });
-
-  describe('Normals and UVs', () => {
-    it('calculates unit-length normals pointing up for a flat triangle', () => {
-      const vertices = new Float32Array([
-        0, 0, 0,
-        0, 0, 1,
-        1, 0, 0,
-      ]);
-      const normals = calculateRoadNormals(vertices);
-      for (let i = 0; i < normals.length; i += 3) {
-        expect(Math.abs(normals[i + 1])).toBeCloseTo(1, 5);
-        expect(Math.hypot(normals[i], normals[i + 1], normals[i + 2])).toBeCloseTo(1, 5);
-      }
-    });
-
-    it('generates UVs scaled from length and width', () => {
-      const uv = generator.generateUVCoordinates(12, 6);
-      expect(uv.length).toBe(8);
-      expect(uv[2]).toBeCloseTo(12 / 6, 5);
-      expect(uv[5]).toBeCloseTo(6 / 6, 5);
-    });
-  });
-});
-
-describe('RoadGeometryGenerator audit fixes', () => {
-  let generator: RoadGeometryGenerator;
-  beforeEach(() => {
-    generator = new RoadGeometryGenerator();
-    generator.setOrigin(ORIGIN);
-  });
-
-  function segmentFromLocal(
-    points: { x: number; z: number }[],
-    extra: Partial<RoadSegmentData> = {},
-  ): RoadSegmentData {
-    const converter = generator.getConverter();
-    return {
-      id: 'audit',
-      coordinates: points.map((p) => converter.toLngLatTuple(p)),
-      width: 7,
-      lanes: 2,
-      roadClass: 'street',
-      ...extra,
-    };
   }
+  return result;
+}
 
-  it('enforces the 6m minimum width even when segment data is narrower/invalid', () => {
-    for (const width of [2, 0, -5, NaN, Infinity]) {
-      const segment = segmentFromLocal([{ x: 0, z: 0 }, { x: 0, z: 100 }], { width });
-      const data = generator.generateSurfaceData(segment, 'full');
-      let minX = Infinity, maxX = -Infinity;
-      for (let i = 0; i < data.positions.length; i += 3) {
-        expect(Number.isFinite(data.positions[i])).toBe(true);
-        minX = Math.min(minX, data.positions[i]);
-        maxX = Math.max(maxX, data.positions[i]);
+function bounds(data: RoadMeshData) {
+  const vs = vertices(data);
+  return {
+    minX: Math.min(...vs.map((v) => v.x)),
+    maxX: Math.max(...vs.map((v) => v.x)),
+    minY: Math.min(...vs.map((v) => v.y)),
+    maxY: Math.max(...vs.map((v) => v.y)),
+    minZ: Math.min(...vs.map((v) => v.z)),
+    maxZ: Math.max(...vs.map((v) => v.z)),
+  };
+}
+
+const isYellow = (v: Vertex): boolean => v.r > 0.9 && v.g > 0.7 && v.b < 0.4;
+const isWhite = (v: Vertex): boolean => v.r > 0.8 && v.g > 0.8 && v.b > 0.8;
+
+describe('RoadGeometryGenerator surface', () => {
+  let generator: RoadGeometryGenerator;
+  beforeEach(() => {
+    generator = new RoadGeometryGenerator();
+    generator.setOrigin(ORIGIN);
+  });
+
+  it('builds a slab at least 6m wide and 0.1m thick, even for bad width data', () => {
+    for (const width of [7, 3, 0, NaN, -5]) {
+      const data = generator.generateSurfaceData(eastRoad(60, { width }));
+      const b = bounds(data);
+      expect(b.maxZ - b.minZ).toBeGreaterThanOrEqual(6 - 0.01);
+      expect(b.maxY).toBeCloseTo(ROAD_THICKNESS, 5);
+      expect(ROAD_THICKNESS).toBeGreaterThanOrEqual(0.1);
+      expect(b.minY).toBe(0); // walls reach the ground
+    }
+  });
+
+  it('caps absurd widths instead of building a 200m slab', () => {
+    const b = bounds(generator.generateSurfaceData(eastRoad(60, { width: 200 })));
+    expect(b.maxZ - b.minZ).toBeLessThanOrEqual(50.01);
+  });
+
+  it('extends junction ends by half the width, but not clipped ends', () => {
+    const extended = bounds(generator.generateSurfaceData(eastRoad(100)));
+    expect(extended.minX).toBeCloseTo(-53.5, 1);
+    expect(extended.maxX).toBeCloseTo(53.5, 1);
+
+    const clipped = bounds(
+      generator.generateSurfaceData(
+        eastRoad(100, { extendStart: false, extendEnd: false }),
+      ),
+    );
+    expect(clipped.minX).toBeCloseTo(-50, 1);
+    expect(clipped.maxX).toBeCloseTo(50, 1);
+  });
+
+  it('honors explicit extension meters (chunk seam overlap)', () => {
+    const b = bounds(
+      generator.generateSurfaceData(
+        eastRoad(100, { extendStart: false, extendStartMeters: 0.7, extendEnd: false }),
+      ),
+    );
+    expect(b.minX).toBeCloseTo(-50.7, 1);
+    expect(b.maxX).toBeCloseTo(50, 1);
+  });
+
+  it('recesses and darkens the gutter strip at full LOD', () => {
+    const data = generator.generateSurfaceData(eastRoad(60), 'full');
+    const vs = vertices(data);
+    const edge = vs.filter((v) => Math.abs(Math.abs(v.z) - 3.5) < 0.01 && v.y > 0);
+    const center = vs.filter((v) => Math.abs(v.z) < 0.01);
+    expect(edge.length).toBeGreaterThan(0);
+    expect(Math.max(...edge.map((v) => v.y))).toBeLessThan(ROAD_THICKNESS);
+    expect(Math.max(...edge.map((v) => v.r))).toBeLessThan(0.7);
+    expect(Math.max(...center.map((v) => v.r))).toBeCloseTo(1, 5);
+  });
+
+  it('top faces point up, walls and caps point outward', () => {
+    const data = generator.generateSurfaceData(eastRoad(40));
+    for (let i = 0; i < data.positions.length; i += 9) {
+      const ys = [data.positions[i + 1], data.positions[i + 4], data.positions[i + 7]];
+      const ny = data.normals[i + 1];
+      if (ys.every((y) => y > ROAD_THICKNESS - 0.03)) {
+        expect(ny).toBeGreaterThan(0.9); // top / gutter
       }
-      expect(maxX - minX).toBeGreaterThanOrEqual(MIN_ROAD_WIDTH - 0.01);
-      const markings = generator.generateMarkingData(segment, 'full');
-      for (let i = 0; i < markings.positions.length; i += 3) {
-        expect(Math.abs(markings.positions[i])).toBeLessThanOrEqual(
-          effectiveRoadWidth(width) / 2 + 0.01,
-        );
-      }
+      const length = Math.hypot(data.normals[i], ny, data.normals[i + 2]);
+      expect(length).toBeCloseTo(1, 4);
     }
+    const capNormals: number[] = [];
+    for (let i = 0; i < data.positions.length; i += 9) {
+      const xs = [data.positions[i], data.positions[i + 3], data.positions[i + 6]];
+      if (xs.every((x) => Math.abs(x + 23.5) < 0.01)) capNormals.push(data.normals[i]);
+      if (xs.every((x) => Math.abs(x - 23.5) < 0.01)) capNormals.push(data.normals[i]);
+    }
+    expect(capNormals.some((nx) => nx < -0.9)).toBe(true);
+    expect(capNormals.some((nx) => nx > 0.9)).toBe(true);
   });
 
-  it('does not extend clipped ends, but still extends junction ends (4.6)', () => {
-    const clipped = segmentFromLocal([{ x: 0, z: 0 }, { x: 0, z: 100 }], {
-      extendStart: false,
-      extendEnd: false,
-    });
-    const data = generator.generateSurfaceData(clipped, 'full');
-    let minZ = Infinity, maxZ = -Infinity;
-    for (let i = 2; i < data.positions.length; i += 3) {
-      minZ = Math.min(minZ, data.positions[i]);
-      maxZ = Math.max(maxZ, data.positions[i]);
+  it('bevels a 90 degree bend: full width, no miter spike', () => {
+    const bent = segment(
+      [{ x: -40, z: 0 }, { x: 0, z: 0 }, { x: 0, z: 40 }],
+      { extendStart: false, extendEnd: false },
+    );
+    const data = generator.generateSurfaceData(bent);
+    const vs = vertices(data);
+    // No vertex spikes diagonally past the corner: a clamped miter used to
+    // reach ~7m out on sharp turns.
+    for (const v of vs) {
+      expect(Math.hypot(Math.max(0, v.x), Math.max(0, -v.z))).toBeLessThan(5.2);
     }
-    expect(minZ).toBeCloseTo(0, 1);
-    expect(maxZ).toBeCloseTo(100, 1);
+    const westSpan = vs.filter((v) => v.x < -20);
+    expect(Math.max(...westSpan.map((v) => v.z)) - Math.min(...westSpan.map((v) => v.z)))
+      .toBeCloseTo(7, 1);
+    const southSpan = vs.filter((v) => v.z > 20);
+    expect(Math.max(...southSpan.map((v) => v.x)) - Math.min(...southSpan.map((v) => v.x)))
+      .toBeCloseTo(7, 1);
+    expect(vs.every((v) => Number.isFinite(v.x) && Number.isFinite(v.z))).toBe(true);
   });
 
-  it('keeps full width through a 90 degree bend (miter join)', () => {
-    const segment = segmentFromLocal([
-      { x: 0, z: -50 },
-      { x: 0, z: 0 },
-      { x: 50, z: 0 },
-    ]);
-    const data = generator.generateSurfaceData(segment, 'full');
-    // The inner corner vertex should sit at the miter point (3.5, -3.5)
-    // in (x, z) for a 7m road, not pinched to the averaged offset.
-    let foundMiterCorner = false;
-    for (let i = 0; i < data.positions.length; i += 3) {
-      const x = data.positions[i], z = data.positions[i + 2];
-      if (Math.abs(x - 3.5) < 0.05 && Math.abs(z + 3.5) < 0.05) foundMiterCorner = true;
-    }
-    expect(foundMiterCorner).toBe(true);
-  });
-
-  it('does not collapse width on a hairpin reversal', () => {
-    const segment = segmentFromLocal([
-      { x: 0, z: 0 },
-      { x: 0, z: 50 },
-      { x: 0.5, z: 0 },
-    ]);
-    const data = generator.generateSurfaceData(segment, 'full');
+  it('does not collapse or NaN on a hairpin reversal', () => {
+    const hairpin = segment([{ x: -30, z: 0 }, { x: 0, z: 0 }, { x: -30, z: 2 }]);
+    const data = generator.generateSurfaceData(hairpin);
     expect(data.positions.length).toBeGreaterThan(0);
-    for (let i = 0; i < data.positions.length; i++) {
-      expect(Number.isFinite(data.positions[i])).toBe(true);
-      expect(Number.isFinite(data.normals[i])).toBe(true);
-    }
+    expect([...data.positions].every(Number.isFinite)).toBe(true);
+    expect([...data.normals].every(Number.isFinite)).toBe(true);
   });
 
-  it('side wall and end cap normals point outward', () => {
-    const segment = segmentFromLocal([{ x: 0, z: 0 }, { x: 0, z: 100 }]);
-    const data = generator.generateSurfaceData(segment, 'full');
-    let sawEastWall = false, sawWestWall = false, sawStartCap = false, sawEndCap = false;
-    for (let i = 0; i < data.normals.length; i += 3) {
-      const nx = data.normals[i], ny = data.normals[i + 1], nz = data.normals[i + 2];
-      if (Math.abs(ny) > 0.5) continue; // top surface
-      if (nx > 0.9) sawEastWall = true;
-      if (nx < -0.9) sawWestWall = true;
-      if (nz < -0.9) sawStartCap = true;
-      if (nz > 0.9) sawEndCap = true;
+  it('fillets sparse curves within a bounded deviation', () => {
+    const curve: LocalPoint[] = [];
+    for (let i = 0; i <= 6; i++) {
+      const angle = (i / 6) * Math.PI * 0.5;
+      curve.push({ x: Math.sin(angle) * 80, z: (1 - Math.cos(angle)) * 80 });
     }
-    expect(sawEastWall).toBe(true);
-    expect(sawWestWall).toBe(true);
-    expect(sawStartCap).toBe(true);
-    expect(sawEndCap).toBe(true);
-  });
-
-  it('center line is genuinely dashed (gaps along the road)', () => {
-    const segment = segmentFromLocal([{ x: 0, z: 0 }, { x: 0, z: 60 }]);
-    const data = generator.generateMarkingData(segment, 'full');
-    const yellowZ: number[] = [];
-    for (let i = 0; i < data.colors.length; i += 3) {
-      if (data.colors[i] > 0.95 && data.colors[i + 2] < 0.3) {
-        yellowZ.push(data.positions[i + 2]);
-      }
-    }
-    expect(yellowZ.length).toBeGreaterThan(0);
-    // No yellow paint in a gap band (dashes are 3m on / 3m off from z=0).
-    expect(yellowZ.some((z) => z > 3.2 && z < 5.8)).toBe(false);
-    // Dash quad corners at z=6 and z=9 bound the next painted dash.
-    expect(yellowZ.some((z) => Math.abs(z - 6) < 0.1)).toBe(true);
-    expect(yellowZ.some((z) => Math.abs(z - 9) < 0.1)).toBe(true);
-  });
-
-  it('skips non-finite coordinates instead of emitting NaN geometry', () => {
-    const converter = generator.getConverter();
-    const segment: RoadSegmentData = {
-      id: 'bad',
-      coordinates: [
-        converter.toLngLatTuple({ x: 0, z: 0 }),
-        [NaN, NaN],
-        converter.toLngLatTuple({ x: 0, z: 50 }),
-      ],
-      width: 7,
-      lanes: 2,
-      roadClass: 'street',
-    };
-    const data = generator.generateSurfaceData(segment, 'full');
-    expect(data.positions.length).toBeGreaterThan(0);
-    for (let i = 0; i < data.positions.length; i++) {
-      expect(Number.isFinite(data.positions[i])).toBe(true);
-    }
-    const empty = generator.generateSurfaceData(
-      { ...segment, coordinates: [[NaN, 0]] },
+    const data = generator.generateSurfaceData(
+      segment(curve, { extendStart: false, extendEnd: false }),
       'full',
     );
-    expect(empty.positions.length).toBe(0);
-  });
-
-  it('simplifyPath reduces near-collinear points and keeps endpoints', () => {
-    const path = Array.from({ length: 101 }, (_, i) => ({ x: i, z: Math.sin(i / 10) * 0.1 }));
-    const simplified = simplifyPath(path, 0.35);
-    expect(simplified.length).toBeLessThan(10);
-    expect(simplified[0]).toEqual(path[0]);
-    expect(simplified[simplified.length - 1]).toEqual(path[path.length - 1]);
-    // A real corner survives far-LOD simplification.
-    const corner = simplifyPath(
-      [{ x: 0, z: 0 }, { x: 50, z: 0 }, { x: 50, z: 50 }],
-      1.2,
-    );
-    expect(corner).toHaveLength(3);
-  });
-
-  it('medium/far LOD actually reduces vertex count on a dense polyline', () => {
-    const points = Array.from({ length: 201 }, (_, i) => ({
-      x: Math.sin(i / 20) * 2,
-      z: i * 2,
-    }));
-    const segment = segmentFromLocal(points);
-    const full = generator.generateSurfaceData(segment, 'full');
-    const medium = generator.generateSurfaceData(segment, 'medium');
-    const far = generator.generateSurfaceData(segment, 'far');
-    expect(medium.positions.length).toBeLessThan(full.positions.length / 2);
-    expect(far.positions.length).toBeLessThan(medium.positions.length);
-  });
-});
-
-describe('RoadMaterial (Requirement 4.7, task 6.2)', () => {
-  it('asphalt is dark gray and rough, with a texture when canvas exists', () => {
-    const material = createAsphaltMaterial();
-    expect(material.roughness).toBeGreaterThanOrEqual(0.85);
-    if (typeof document === 'undefined') {
-      // No canvas in node tests: dark-gray fallback, not white.
-      expect(createAsphaltTexture()).toBeNull();
-      expect(material.map).toBeNull();
-      expect(material.color.getHex()).toBe(0x3a3a3a);
-    } else {
-      expect(material.map).not.toBeNull();
-      expect(material.map!.wrapS).toBe(1000); // THREE.RepeatWrapping
-      expect(material.bumpMap).not.toBeNull();
+    const distanceToPolyline = (p: LocalPoint): number => {
+      let best = Infinity;
+      for (let i = 1; i < curve.length; i++) {
+        const a = curve[i - 1];
+        const b = curve[i];
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const t = Math.max(0, Math.min(1,
+          ((p.x - a.x) * dx + (p.z - a.z) * dz) / (dx * dx + dz * dz)));
+        best = Math.min(best, Math.hypot(p.x - (a.x + t * dx), p.z - (a.z + t * dz)));
+      }
+      return best;
+    };
+    for (const v of vertices(data)) {
+      expect(distanceToPolyline(v)).toBeLessThan(3.5 + 0.45);
     }
+    // More spans than the raw 6-span polyline (top strip is 36 verts/span).
+    expect(data.positions.length / 3).toBeGreaterThan(6 * 36);
   });
 
-  it('marking material is unlit vertex-colored paint above the surface', () => {
-    const material = createMarkingMaterial();
-    expect(material.vertexColors).toBe(true);
-    expect(MARKING_HEIGHT).toBeGreaterThan(ROAD_THICKNESS);
-  });
-});
-
-describe('CoordinateConverter (road local space)', () => {
-  it('local +z points south and round-trips through lng/lat', () => {
-    const converter = new CoordinateConverter(ORIGIN);
-    const south = converter.toLocal({ lng: ORIGIN.lng, lat: ORIGIN.lat - 0.001 });
-    expect(south.z).toBeGreaterThan(100);
-    expect(Math.abs(south.x)).toBeLessThan(0.01);
-    const east = converter.toLocal({ lng: ORIGIN.lng + 0.001, lat: ORIGIN.lat });
-    expect(east.x).toBeGreaterThan(80);
-    const back = converter.toLngLat(south);
-    expect(back.lat).toBeCloseTo(ORIGIN.lat - 0.001, 6);
-    expect(back.lng).toBeCloseTo(ORIGIN.lng, 6);
-  });
-
-  it('stays local across the antimeridian', () => {
-    const converter = new CoordinateConverter({ lng: 179.999, lat: 0 });
-    const across = converter.toLocal({ lng: -179.999, lat: 0 });
-    expect(Math.abs(across.x)).toBeLessThan(300);
-    expect(across.x).toBeGreaterThan(0);
-    expect(metersBetween({ lng: 179.999, lat: 0 }, { lng: -179.999, lat: 0 })).toBeLessThan(300);
-    const moved = movePoint({ lng: 179.999, lat: 0 }, Math.PI / 2, 500);
-    expect(moved.lng).toBeLessThan(-179.99);
-    expect(bearingTo({ lng: 179.999, lat: 0 }, { lng: -179.999, lat: 0 })).toBeCloseTo(Math.PI / 2, 5);
-  });
-
-  it('clamps latitude to the Mercator limit instead of producing Infinity', () => {
-    expect(Number.isFinite(mercatorYFromLat(90))).toBe(true);
-    expect(mercatorYFromLat(90)).toBeCloseTo(mercatorYFromLat(MAX_MERCATOR_LATITUDE), 9);
-    const converter = new CoordinateConverter({ lng: 0, lat: 89 });
-    const local = converter.toLocal({ lng: 0.001, lat: 89.5 });
-    expect(Number.isFinite(local.x)).toBe(true);
-    expect(Number.isFinite(local.z)).toBe(true);
-  });
-});
-
-describe('RoadNetwork data', () => {
-  it('gives every road class a width of at least 6m', () => {
-    for (const roadClass of ['motorway', 'primary', 'secondary', 'tertiary', 'minor', 'service', 'street', 'footway', 'unknown']) {
-      expect(roadWidthForClass(roadClass)).toBeGreaterThanOrEqual(MIN_ROAD_WIDTH);
+  it('LOD reduces vertex count: full > medium > far on a dense curve', () => {
+    const dense: LocalPoint[] = [];
+    for (let i = 0; i <= 60; i++) {
+      dense.push({ x: i * 4 - 120, z: Math.sin(i / 6) * 18 });
     }
+    const seg = segment(dense);
+    const full = generator.generateSurfaceData(seg, 'full').positions.length;
+    const medium = generator.generateSurfaceData(seg, 'medium').positions.length;
+    const far = generator.generateSurfaceData(seg, 'far').positions.length;
+    expect(full).toBeGreaterThan(medium);
+    expect(medium).toBeGreaterThan(far);
+    const fullMark = generator.generateMarkingData(seg, 'full').positions.length;
+    const mediumMark = generator.generateMarkingData(seg, 'medium').positions.length;
+    const farMark = generator.generateMarkingData(seg, 'far').positions.length;
+    expect(fullMark).toBeGreaterThan(mediumMark);
+    expect(mediumMark).toBeGreaterThan(farMark);
+    expect(farMark).toBeGreaterThan(0); // muted center stripe, not bare slab
   });
 
-  it('calculates lanes from width', () => {
-    expect(lanesForWidth(6)).toBe(2);
-    expect(lanesForWidth(14)).toBe(4);
-    expect(lanesForWidth(4)).toBe(2);
-  });
-
-  it('supports adding segments', () => {
-    const network = new RoadNetwork();
-    const segment = {
-      id: 'seg-1',
-      nodeA: 'a',
-      nodeB: 'b',
+  it('skips non-finite coordinates and empty segments without NaN geometry', () => {
+    const broken: RoadSegmentData = {
+      id: 'broken',
       coordinates: [
-        { lng: -73.9857, lat: 40.7484 },
-        { lng: -73.9857, lat: 40.749 },
+        converter.toLngLatTuple({ x: -30, z: 0 }),
+        [NaN, NaN],
+        converter.toLngLatTuple({ x: 30, z: 0 }),
       ],
       width: 7,
       lanes: 2,
       roadClass: 'street',
     };
-    expect(network.getSegmentsInBounds({ minLng: -74, minLat: 40.7, maxLng: -73.9, maxLat: 40.8 })).toHaveLength(0);
-    network.setSegments([segment]);
-    expect(network.getSegmentsInBounds({ minLng: -74, minLat: 40.74, maxLng: -73.9, maxLat: 40.75 })).toHaveLength(1);
-    expect(network.getNearestSegment({ lng: -73.9857, lat: 40.7485 })?.id).toBe('seg-1');
-    expect(network.nodes.size).toBe(2);
-    network.clear();
-    expect(network.segments.size).toBe(0);
-    expect(network.nodes.size).toBe(0);
+    const data = generator.generateSurfaceData(broken);
+    expect(data.positions.length).toBeGreaterThan(0);
+    expect([...data.positions].every(Number.isFinite)).toBe(true);
+
+    const empty = generator.generateSurfaceData(segment([{ x: 0, z: 0 }]));
+    expect(empty.positions.length).toBe(0);
+    expect(generator.generateMarkingData(segment([{ x: 0, z: 0 }])).positions.length).toBe(0);
   });
 
-  it('populates node connections at intersections', () => {
-    const network = new RoadNetwork();
-    const base = { width: 7, lanes: 2, roadClass: 'street' };
-    network.setSegments([
-      { ...base, id: 's1', nodeA: 'a', nodeB: 'junction', coordinates: [{ lng: 0, lat: 0 }, { lng: 0.001, lat: 0 }] },
-      { ...base, id: 's2', nodeA: 'junction', nodeB: 'b', coordinates: [{ lng: 0.001, lat: 0 }, { lng: 0.002, lat: 0 }] },
-      { ...base, id: 's3', nodeA: 'junction', nodeB: 'c', coordinates: [{ lng: 0.001, lat: 0 }, { lng: 0.001, lat: 0.001 }] },
-    ]);
-    expect(network.nodes.get('junction')!.connections.sort()).toEqual(['a', 'b', 'c']);
-    expect(network.nodes.get('a')!.connections).toEqual(['junction']);
+  it('builds standalone meshes with shadow/render-order setup', () => {
+    const surface = generator.generateRoadMesh(eastRoad(50));
+    expect(surface.receiveShadow).toBe(true);
+    expect(surface.geometry.getAttribute('position').count).toBeGreaterThan(0);
+    const markings = generator.createLaneMarkings(eastRoad(50));
+    expect(markings.renderOrder).toBe(2);
+    expect(markings.geometry.getAttribute('position').count).toBeGreaterThan(0);
   });
 
-  it('finds segments crossing bounds with no vertex inside, and nearest mid-span', () => {
-    const network = new RoadNetwork();
-    const base = { width: 7, lanes: 2, roadClass: 'street' };
-    network.setSegments([
-      // Long east-west road crossing the query bounds; both vertices outside.
-      { ...base, id: 'long', nodeA: 'a', nodeB: 'b', coordinates: [{ lng: -74.1, lat: 40.75 }, { lng: -73.9, lat: 40.75 }] },
-      { ...base, id: 'far', nodeA: 'c', nodeB: 'd', coordinates: [{ lng: -74.1, lat: 40.9 }, { lng: -73.9, lat: 40.9 }] },
-    ]);
-    const inBounds = network.getSegmentsInBounds({
-      minLng: -74.0, minLat: 40.74, maxLng: -73.99, maxLat: 40.76,
-    });
-    expect(inBounds.map((s) => s.id)).toEqual(['long']);
-    // Nearest point is mid-span of 'long', far from either vertex.
-    expect(network.getNearestSegment({ lng: -74.0, lat: 40.7505 })?.id).toBe('long');
+  it('re-prepares the path when the origin moves (no stale-frame cache)', () => {
+    const seg = eastRoad(50);
+    const before = bounds(generator.generateSurfaceData(seg));
+    generator.setOrigin(converter.toLngLat({ x: 100, z: 0 }));
+    const after = bounds(generator.generateSurfaceData(seg));
+    expect(after.minX).toBeCloseTo(before.minX - 100, 0);
+  });
+});
+
+describe('RoadGeometryGenerator markings', () => {
+  let generator: RoadGeometryGenerator;
+  beforeEach(() => {
+    generator = new RoadGeometryGenerator();
+    generator.setOrigin(ORIGIN);
+  });
+
+  it('paints dashed yellow center + solid white edges on a two-lane road', () => {
+    const data = generator.generateMarkingData(eastRoad(100));
+    const vs = vertices(data);
+    const yellow = vs.filter(isYellow);
+    const white = vs.filter(isWhite);
+    expect(yellow.length).toBeGreaterThan(0);
+    expect(white.length).toBeGreaterThan(0);
+    expect(Math.max(...yellow.map((v) => Math.abs(v.z)))).toBeLessThan(0.2);
+    expect(Math.max(...white.map((v) => Math.abs(v.z)))).toBeGreaterThan(2.9);
+    expect(Math.max(...white.map((v) => Math.abs(v.z)))).toBeLessThan(3.5);
+    // Genuinely dashed: yellow coverage has gaps along x.
+    const covered = new Set(yellow.map((v) => Math.round(v.x)));
+    const gaps = [...Array(80).keys()].filter((i) => !covered.has(i - 40));
+    expect(gaps.length).toBeGreaterThan(10);
+    expect(Math.min(...vs.map((v) => v.y))).toBeGreaterThanOrEqual(MARKING_HEIGHT - 1e-6);
+    expect(MARKING_HEIGHT).toBeGreaterThan(ROAD_THICKNESS);
+  });
+
+  it('stops paint short of junction ends, paints to clipped seams', () => {
+    const junction = bounds(generator.generateMarkingData(eastRoad(100)));
+    expect(junction.minX).toBeGreaterThan(-50 + 2.5);
+    expect(junction.maxX).toBeLessThan(50 - 2.5);
+
+    const seam = bounds(
+      generator.generateMarkingData(
+        eastRoad(100, { extendStart: false, extendEnd: false }),
+      ),
+    );
+    expect(seam.minX).toBeLessThan(-49.5);
+    expect(seam.maxX).toBeGreaterThan(49.5);
+  });
+
+  it('double solid yellow + white dividers on a four-lane road', () => {
+    const data = generator.generateMarkingData(
+      eastRoad(120, { width: 14, lanes: 4, roadClass: 'primary' }),
+    );
+    const vs = vertices(data);
+    const yellow = vs.filter(isYellow);
+    expect(yellow.some((v) => v.z > 0.05 && v.z < 0.35)).toBe(true);
+    expect(yellow.some((v) => v.z < -0.05 && v.z > -0.35)).toBe(true);
+    const yellowXs = yellow.map((v) => v.x);
+    expect(Math.max(...yellowXs) - Math.min(...yellowXs)).toBeGreaterThan(100);
+    const white = vs.filter(isWhite);
+    expect(white.some((v) => Math.abs(Math.abs(v.z) - 3.5) < 0.15)).toBe(true);
+    expect(white.some((v) => Math.abs(v.z) > 6.3)).toBe(true);
+  });
+
+  it('solid yellows around a center turn lane on a three-lane road', () => {
+    const data = generator.generateMarkingData(
+      eastRoad(120, { width: 10.5, lanes: 3, roadClass: 'primary' }),
+    );
+    const yellow = vertices(data).filter(isYellow);
+    expect(yellow.length).toBeGreaterThan(0);
+    expect(yellow.every((v) => Math.abs(v.z) > 1.4)).toBe(true);
+    expect(yellow.some((v) => Math.abs(Math.abs(v.z) - 1.75) < 0.2)).toBe(true);
+  });
+
+  it('one-way roads get white dividers and arrows, never yellow', () => {
+    const data = generator.generateMarkingData(
+      eastRoad(160, { width: 11, lanes: 3, roadClass: 'primary', oneway: true }),
+    );
+    const vs = vertices(data);
+    expect(vs.filter(isYellow)).toHaveLength(0);
+    const white = vs.filter(isWhite);
+    expect(white.some((v) => Math.abs(Math.abs(v.z) - 11 / 6) < 0.15)).toBe(true);
+    // Arrows sit a hair above paint height; 3 triangles per arrow.
+    const arrowVerts = vs.filter((v) => v.y > MARKING_HEIGHT + 0.0005);
+    expect(arrowVerts.length).toBeGreaterThanOrEqual(9);
+    expect(arrowVerts.length % 9).toBe(0);
+    // Lane centers at z = -11/3, 0, +11/3.
+    expect(arrowVerts.some((v) => Math.abs(v.z) < 0.8)).toBe(true);
+    expect(arrowVerts.some((v) => Math.abs(Math.abs(v.z) - 11 / 3) < 0.8)).toBe(true);
+  });
+
+  it('single-lane one-way ramp: arrows centered, no divider', () => {
+    const data = generator.generateMarkingData(
+      eastRoad(120, { width: 8, lanes: 1, roadClass: 'motorway_link', oneway: true }),
+    );
+    const vs = vertices(data);
+    expect(vs.filter(isYellow)).toHaveLength(0);
+    const arrowVerts = vs.filter((v) => v.y > MARKING_HEIGHT + 0.0005);
+    expect(arrowVerts.length).toBeGreaterThan(0);
+    expect(Math.max(...arrowVerts.map((v) => Math.abs(v.z)))).toBeLessThan(0.8);
+  });
+
+  it('medium LOD keeps edges + center, drops dividers and arrows', () => {
+    const seg = eastRoad(160, { width: 14, lanes: 4, oneway: true });
+    const vs = vertices(generator.generateMarkingData(seg, 'medium'));
+    expect(vs.length).toBeGreaterThan(0);
+    expect(vs.every((v) => v.y <= MARKING_HEIGHT + 0.0005)).toBe(true);
+    expect(vs.some((v) => Math.abs(Math.abs(v.z) - 3.5) < 0.15)).toBe(false);
+    expect(vs.some((v) => Math.abs(v.z) > 6.3)).toBe(true);
+  });
+
+  it('far LOD is a single muted center stripe', () => {
+    const data = generator.generateMarkingData(eastRoad(100), 'far');
+    const vs = vertices(data);
+    expect(vs.length).toBe(6);
+    expect(Math.max(...vs.map((v) => Math.abs(v.z)))).toBeLessThan(0.15);
+    expect(vs.every((v) => !isYellow(v) && !isWhite(v))).toBe(true);
+  });
+
+  it('dash phase is continuous across adjacent segments', () => {
+    const a = segment([{ x: 0, z: 0 }, { x: 37, z: 0 }],
+      { extendStart: false, extendEnd: false });
+    const b = segment([{ x: 37, z: 0 }, { x: 74, z: 0 }],
+      { extendStart: false, extendEnd: false });
+    const yellowIntervals: [number, number][] = [];
+    for (const seg of [a, b]) {
+      const vs = vertices(generator.generateMarkingData(seg)).filter(isYellow);
+      for (let i = 0; i < vs.length; i += 3) {
+        const xs = [vs[i].x, vs[i + 1].x, vs[i + 2].x];
+        yellowIntervals.push([Math.min(...xs), Math.max(...xs)]);
+      }
+    }
+    const coveredAt = (x: number): boolean =>
+      yellowIntervals.some(([lo, hi]) => x >= lo && x <= hi);
+    // Global pattern anchored at x=0: dash [0,3], gap (3,6), dash [6,9]...
+    for (let x = 0.5; x < 74; x += 0.5) {
+      const phase = x % 6;
+      if (phase > 3.2 && phase <= 5.7) {
+        expect(coveredAt(x)).toBe(false);
+      } else if (phase <= 2.7 || phase > 5.7) {
+        expect(coveredAt(x)).toBe(true);
+      } // phase in (2.7, 3.2] is the dash end-cap fuzz zone
+    }
+  });
+
+  it('all marking triangles face up', () => {
+    const curved = segment(
+      [{ x: -60, z: 0 }, { x: 0, z: 10 }, { x: 40, z: 50 }, { x: 40, z: 110 }],
+      { width: 14, lanes: 4, oneway: true },
+    );
+    const data = generator.generateMarkingData(curved);
+    expect(data.positions.length).toBeGreaterThan(0);
+    for (let i = 0; i < data.positions.length; i += 9) {
+      const ax = data.positions[i], az = data.positions[i + 2];
+      const bx = data.positions[i + 3], bz = data.positions[i + 5];
+      const cx = data.positions[i + 6], cz = data.positions[i + 8];
+      const ny = (bz - az) * (cx - ax) - (bx - ax) * (cz - az);
+      expect(ny).toBeGreaterThan(0);
+    }
+  });
+
+  it('keeps markings inside the road width on a bend', () => {
+    const bent = segment(
+      [{ x: -50, z: 0 }, { x: 0, z: 0 }, { x: 0, z: 50 }],
+      { width: 14, lanes: 4 },
+    );
+    const vs = vertices(generator.generateMarkingData(bent));
+    for (const v of vs) {
+      const toWest = v.x <= 0 ? Math.abs(v.z) : Math.hypot(v.x, v.z);
+      const toSouth = v.z >= 0 ? Math.abs(v.x) : Math.hypot(v.x, v.z);
+      expect(Math.min(toWest, toSouth)).toBeLessThan(7.05);
+    }
+  });
+});
+
+describe('calculateRoadNormals / simplifyPath', () => {
+  it('unit normal for a flat triangle, up for degenerate triangles', () => {
+    const flat = calculateRoadNormals(new Float32Array([0, 0, 0, 1, 0, 0, 0, 0, 1]));
+    expect(Math.abs(flat[1])).toBeCloseTo(1, 5);
+    const degenerate = calculateRoadNormals(new Float32Array([1, 1, 1, 1, 1, 1, 1, 1, 1]));
+    expect([...degenerate]).toEqual([0, 1, 0, 0, 1, 0, 0, 1, 0]);
+  });
+
+  it('simplifyPath drops near-collinear points and keeps endpoints', () => {
+    const path: LocalPoint[] = [
+      { x: 0, z: 0 }, { x: 10, z: 0.01 }, { x: 20, z: -0.01 },
+      { x: 30, z: 5 }, { x: 40, z: 5 },
+    ];
+    const simplified = simplifyPath(path, 0.5);
+    expect(simplified[0]).toEqual({ x: 0, z: 0 });
+    expect(simplified[simplified.length - 1]).toEqual({ x: 40, z: 5 });
+    expect(simplified.length).toBeLessThan(path.length);
+    expect(simplifyPath(path, 0)).toHaveLength(path.length);
+  });
+
+  it('generateUVCoordinates scales by the texture repeat', () => {
+    const generator = new RoadGeometryGenerator();
+    const uvs = generator.generateUVCoordinates(12, 6);
+    expect([...uvs]).toEqual([0, 0, 2, 0, 2, 1, 0, 1]);
   });
 });

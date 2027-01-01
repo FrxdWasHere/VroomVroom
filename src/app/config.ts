@@ -1,0 +1,10 @@
+import type { GeoPoint } from '../utils/CoordinateConverter';
+export const START: GeoPoint = { lng: -73.9849, lat: 40.7480 };
+export const DESTINATION: GeoPoint = { lng: -73.9788, lat: 40.7527 };
+export const WORLD_SCALE = 111_320;
+export const CHASE_HORIZONTAL_FOV = 68;
+export const MAP_VERTICAL_FOV = 36.87;
+export const DEFAULT_DRIVE_ZOOM = 11;
+export const MAP_MODE_ZOOM = 16.3;
+export const STYLE_URL = 'https://tiles.openfreemap.org/styles/liberty';
+export const SIM_STEP = 1 / 120;
