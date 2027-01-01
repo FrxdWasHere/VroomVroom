@@ -1,7 +1,7 @@
 /**
- * RoadManager Tests - vector tile queries (3.7), pooling/cache (3.5),
- * frustum culling (3.8), 500m generation (4.1), dynamic updates (4.8),
- * LOD selection (6.1).
+ * RoadManager tests: tile queries, clipping/chunking, pooling + geometry
+ * cache, LOD, frustum culling, one-way handling, physics segment hygiene,
+ * and junction Y-separation (no z-fighting).
  */
 
 import { describe, it, expect } from 'vitest';
@@ -22,11 +22,11 @@ const converter = new CoordinateConverter(ORIGIN);
 function feature(
   points: LocalPoint[],
   roadClass = 'street',
-  id: string | number = Math.random(),
+  properties: Record<string, unknown> = {},
 ) {
   return {
-    id,
-    properties: { class: roadClass },
+    id: Math.random(),
+    properties: { class: roadClass, ...properties },
     geometry: {
       type: 'LineString',
       coordinates: points.map((p) => converter.toLngLatTuple(p)),
@@ -53,8 +53,16 @@ function managerWith(features: unknown[], sourceType = 'vector') {
   return { manager, state };
 }
 
-function visibleMeshes(manager: RoadManager): THREE.Mesh[] {
+function meshes(manager: RoadManager): THREE.Mesh[] {
   return manager.getGroup().children as THREE.Mesh[];
+}
+
+/** Surface meshes are the even-indexed slot children (surface, markings). */
+function surfaceMeshes(manager: RoadManager): THREE.Mesh[] {
+  return meshes(manager).filter((_, i) => i % 2 === 0);
+}
+function markingMeshes(manager: RoadManager): THREE.Mesh[] {
+  return meshes(manager).filter((_, i) => i % 2 === 1);
 }
 
 function meshCenterX(mesh: THREE.Mesh): number {
@@ -65,7 +73,7 @@ function meshCenterX(mesh: THREE.Mesh): number {
   return count ? sum / count : 0;
 }
 
-describe('lodForDistance (task 6.1)', () => {
+describe('lodForDistance', () => {
   it('uses the design bands: full <50m, medium 50-200m, far beyond', () => {
     expect(lodForDistance(0)).toBe('full');
     expect(lodForDistance(49)).toBe('full');
@@ -73,6 +81,7 @@ describe('lodForDistance (task 6.1)', () => {
     expect(lodForDistance(199)).toBe('medium');
     expect(lodForDistance(200)).toBe('far');
     expect(lodForDistance(500)).toBe('far');
+    expect(lodForDistance(NaN)).toBe('far');
   });
 
   it('hysteresis prevents detail flipping at band edges', () => {
@@ -115,19 +124,19 @@ describe('pointToSegmentDistance / clipPolylineToCircle', () => {
     expect(inside[0].extendEnd).toBe(true);
 
     const reentering = clipPolylineToCircle(
-      [
-        { x: -100, z: 0 },
-        { x: 0, z: 900 },
-        { x: 100, z: 0 },
-      ],
+      [{ x: -100, z: 0 }, { x: 0, z: 900 }, { x: 100, z: 0 }],
       { x: 0, z: 0 },
       500,
     );
     expect(reentering.length).toBe(2);
+    expect(clipPolylineToCircle([{ x: 0, z: 0 }], { x: 0, z: 0 }, 500)).toHaveLength(0);
+    expect(clipPolylineToCircle(
+      [{ x: 0, z: 0 }, { x: 10, z: 0 }], { x: 0, z: 0 }, 0,
+    )).toHaveLength(0);
   });
 });
 
-describe('RoadManager.refresh (Requirements 4.1, 4.8)', () => {
+describe('RoadManager.refresh basics', () => {
   it('generates roads within 500m and excludes roads beyond it', () => {
     const near = feature([{ x: 0, z: -50 }, { x: 0, z: 50 }]);
     const far = feature([{ x: 600, z: -50 }, { x: 600, z: 50 }]);
@@ -151,42 +160,117 @@ describe('RoadManager.refresh (Requirements 4.1, 4.8)', () => {
     expect(second.manager.getActiveSegmentCount()).toBe(1);
   });
 
-  it('includes a long road passing within 500m even if its vertices are far', () => {
-    // Both endpoints 2km away; vertex-only distance checks missed this.
-    const through = feature([{ x: -2000, z: 30 }, { x: 2000, z: 30 }], 'primary');
-    const { manager } = managerWith([through]);
+  it('radius 0 renders nothing but still returns physics', () => {
+    const road = feature([{ x: 10, z: -50 }, { x: 10, z: 50 }]);
+    const { manager } = managerWith([road]);
+    const physics = manager.refresh(ORIGIN, 0);
+    expect(manager.getActiveSegmentCount()).toBe(0);
+    expect(physics.length).toBeGreaterThan(0);
+  });
+
+  it('invalid position hides roads and returns no physics', () => {
+    const road = feature([{ x: 0, z: -50 }, { x: 0, z: 50 }]);
+    const { manager } = managerWith([road]);
     manager.refresh(ORIGIN, 500);
     expect(manager.getActiveSegmentCount()).toBe(1);
-    // Geometry is clipped to the render radius, not generated end-to-end.
-    const surface = visibleMeshes(manager)[0];
-    const position = surface.geometry.getAttribute('position');
-    for (let i = 0; i < surface.geometry.drawRange.count; i++) {
-      expect(Math.hypot(position.getX(i), position.getZ(i))).toBeLessThan(520);
+    const physics = manager.refresh({ lng: NaN, lat: NaN }, 500);
+    expect(manager.getActiveSegmentCount()).toBe(0);
+    expect(physics).toHaveLength(0);
+  });
+
+  it('chunks a long through-road, clipped to the render radius, LOD per chunk', () => {
+    const through = feature([{ x: -2000, z: 30 }, { x: 2000, z: 30 }], 'street');
+    const { manager } = managerWith([through]);
+    manager.refresh(ORIGIN, 500);
+    // 1000m of clipped road in ~150m chunks, not one full-detail slab.
+    expect(manager.getActiveSegmentCount()).toBeGreaterThanOrEqual(5);
+    expect(manager.getActiveSegmentCount()).toBeLessThanOrEqual(9);
+    for (const surface of surfaceMeshes(manager)) {
+      const position = surface.geometry.getAttribute('position');
+      for (let i = 0; i < surface.geometry.drawRange.count; i++) {
+        expect(Math.hypot(position.getX(i), position.getZ(i))).toBeLessThan(530);
+      }
     }
+    // Nearest chunk gets full markings; farthest chunk only the far stripe.
+    const markingCounts = markingMeshes(manager)
+      .map((m) => m.geometry.drawRange.count)
+      .filter((count) => count > 0);
+    expect(Math.max(...markingCounts)).toBeGreaterThan(60);
+    expect(Math.min(...markingCounts)).toBeLessThanOrEqual(12);
   });
 
   it('dedupes tile duplicates (including reversed) but keeps distinct lines', () => {
     const line = [{ x: 0, z: -50 }, { x: 10, z: 0 }, { x: 0, z: 50 }];
-    const duplicate = feature(line, 'street', 'a');
-    const reversedDuplicate = feature([...line].reverse(), 'street', 'b');
-    // Same endpoints, different middle: a distinct road, must be kept.
-    const distinct = feature([{ x: 0, z: -50 }, { x: -30, z: 0 }, { x: 0, z: 50 }], 'street', 'c');
+    const duplicate = feature(line);
+    const reversedDuplicate = feature([...line].reverse());
+    const distinct = feature([{ x: 0, z: -50 }, { x: -30, z: 0 }, { x: 0, z: 50 }]);
     const { manager } = managerWith([duplicate, reversedDuplicate, distinct]);
     manager.refresh(ORIGIN, 500);
     expect(manager.getActiveSegmentCount()).toBe(2);
   });
 
-  it('ignores non-road classes and malformed geometry', () => {
-    const footway = feature([{ x: 0, z: -50 }, { x: 0, z: 50 }], 'path');
+  it('keeps opposite one-way carriageways on identical geometry', () => {
+    const east = feature([{ x: -50, z: 0 }, { x: 50, z: 0 }], 'primary', { oneway: 1 });
+    const west = feature([{ x: 50, z: 0 }, { x: -50, z: 0 }], 'primary', { oneway: 1 });
+    const { manager } = managerWith([east, west]);
+    const physics = manager.refresh(ORIGIN, 500);
+    expect(manager.getActiveSegmentCount()).toBe(2);
+    expect(physics).toHaveLength(2);
+    expect(physics.every((p) => p.oneway)).toBe(true);
+    // Legal directions are opposite.
+    const directions = physics.map((p) => Math.sign(p.b.lng - p.a.lng));
+    expect(directions).toContain(1);
+    expect(directions).toContain(-1);
+  });
+
+  it('ignores non-road classes, tunnels, parking aisles and driveways', () => {
+    const features = [
+      feature([{ x: 0, z: -50 }, { x: 0, z: 50 }], 'path'),
+      feature([{ x: 20, z: -50 }, { x: 20, z: 50 }], 'street', { brunnel: 'tunnel' }),
+      feature([{ x: 40, z: -50 }, { x: 40, z: 50 }], 'service', { service: 'parking_aisle' }),
+      feature([{ x: 60, z: -50 }, { x: 60, z: 50 }], 'service', { subclass: 'driveway' }),
+      feature([{ x: 80, z: -50 }, { x: 80, z: 50 }], 'service'),
+    ];
+    const { manager } = managerWith(features);
+    const physics = manager.refresh(ORIGIN, 500);
+    expect(manager.getActiveSegmentCount()).toBe(1);
+    expect(physics).toHaveLength(1);
+  });
+
+  it('salvages valid runs from a line with a corrupt vertex', () => {
+    const coords = [
+      converter.toLngLatTuple({ x: -80, z: 0 }),
+      converter.toLngLatTuple({ x: -40, z: 0 }),
+      [NaN, NaN],
+      converter.toLngLatTuple({ x: 40, z: 0 }),
+      converter.toLngLatTuple({ x: 80, z: 0 }),
+    ];
     const broken = {
       id: 'x',
       properties: { class: 'street' },
-      geometry: { type: 'LineString', coordinates: [[NaN, NaN], [0, 0]] },
+      geometry: { type: 'LineString', coordinates: coords },
     };
-    const { manager } = managerWith([footway, broken]);
+    const { manager } = managerWith([broken]);
     const physics = manager.refresh(ORIGIN, 500);
-    expect(manager.getActiveSegmentCount()).toBe(0);
-    expect(physics).toHaveLength(0);
+    expect(manager.getActiveSegmentCount()).toBe(2);
+    expect(physics).toHaveLength(2);
+  });
+
+  it('handles MultiLineString features', () => {
+    const multi = {
+      id: 'm',
+      properties: { class: 'minor' },
+      geometry: {
+        type: 'MultiLineString',
+        coordinates: [
+          [converter.toLngLatTuple({ x: -50, z: -20 }), converter.toLngLatTuple({ x: 50, z: -20 })],
+          [converter.toLngLatTuple({ x: -50, z: 20 }), converter.toLngLatTuple({ x: 50, z: 20 })],
+        ],
+      },
+    };
+    const { manager } = managerWith([multi]);
+    manager.refresh(ORIGIN, 500);
+    expect(manager.getActiveSegmentCount()).toBe(2);
   });
 
   it('queries the transportation source-layer, and GeoJSON sources without one', () => {
@@ -210,39 +294,89 @@ describe('RoadManager.refresh (Requirements 4.1, 4.8)', () => {
     manager.refresh(ORIGIN, 500);
     expect(manager.getActiveSegmentCount()).toBe(1);
     state.source = undefined;
-    // Move so the stationary-refresh cache does not mask the source check.
     const physics = manager.refresh(converter.toLngLat({ x: 30, z: 0 }), 500);
     expect(manager.getActiveSegmentCount()).toBe(1);
     expect(physics.length).toBeGreaterThan(0);
   });
 });
 
-describe('RoadManager pooling, caching and dynamic update (3.5, 4.8)', () => {
+describe('RoadManager one-way and physics segments', () => {
+  it('oneway -1 flips physics direction to the legal direction', () => {
+    // Coordinates run east, but legal travel is west.
+    const road = feature([{ x: -50, z: 0 }, { x: 50, z: 0 }], 'primary', { oneway: -1 });
+    const { manager } = managerWith([road]);
+    const physics = manager.refresh(ORIGIN, 500);
+    expect(physics).toHaveLength(1);
+    expect(physics[0].oneway).toBe(true);
+    expect(physics[0].a.lng).toBeGreaterThan(physics[0].b.lng);
+  });
+
+  it('parses string/boolean oneway values from GeoJSON sources', () => {
+    const a = feature([{ x: -50, z: -20 }, { x: 50, z: -20 }], 'street', { oneway: '1' });
+    const b = feature([{ x: -50, z: 20 }, { x: 50, z: 20 }], 'street', { oneway: true });
+    const c = feature([{ x: -50, z: 60 }, { x: 50, z: 60 }], 'street', { oneway: 0 });
+    const { manager } = managerWith([a, b, c], 'geojson');
+    const physics = manager.refresh(ORIGIN, 500);
+    expect(physics.filter((p) => p.oneway)).toHaveLength(2);
+    expect(physics.filter((p) => !p.oneway)).toHaveLength(1);
+  });
+
+  it('one-way links are single-lane for physics and paint', () => {
+    const ramp = feature(
+      [{ x: -60, z: 0 }, { x: 60, z: 0 }],
+      'motorway_link',
+      { oneway: 1 },
+    );
+    const { manager } = managerWith([ramp]);
+    const physics = manager.refresh(ORIGIN, 500);
+    expect(physics[0].lanes).toBe(1);
+    expect(physics[0].width).toBe(8);
+  });
+
+  it('physics is deduplicated, nearest-first and capped', () => {
+    const features: unknown[] = [];
+    for (let i = 0; i < 1000; i++) {
+      const x = 20 + i; // spans at increasing distance east
+      features.push(feature([{ x, z: -5 }, { x, z: 5 }], 'minor'));
+      features.push(feature([{ x, z: -5 }, { x, z: 5 }], 'minor')); // tile duplicate
+    }
+    const { manager } = managerWith(features);
+    const physics = manager.refresh(ORIGIN, 10);
+    expect(physics.length).toBeLessThanOrEqual(900);
+    expect(physics.length).toBeGreaterThan(100);
+    // Nearest first: first segment is the closest one (x=20).
+    const first = converter.toLocal(physics[0].a);
+    expect(Math.abs(first.x - 20)).toBeLessThan(2);
+    const last = converter.toLocal(physics[physics.length - 1].a);
+    expect(last.x).toBeGreaterThan(first.x);
+  });
+});
+
+describe('RoadManager pooling, caching and dynamic update', () => {
   it('reuses pooled geometry for unchanged segments across refreshes', () => {
     const road = feature([{ x: 0, z: -50 }, { x: 0, z: 50 }]);
     const { manager } = managerWith([road]);
     manager.refresh(ORIGIN, 500);
-    const surface = visibleMeshes(manager)[0];
+    const surface = surfaceMeshes(manager)[0];
     const attribute = surface.geometry.getAttribute('position');
     const pooled = manager.getPooledSlotCount();
 
     manager.refresh(ORIGIN, 500);
-    expect(visibleMeshes(manager)[0]).toBe(surface);
+    expect(surfaceMeshes(manager)[0]).toBe(surface);
     expect(surface.geometry.getAttribute('position')).toBe(attribute);
     expect(manager.getPooledSlotCount()).toBe(pooled);
-    expect(manager.getRefreshCount()).toBe(1); // stationary refresh served from cache
+    expect(manager.getRefreshCount()).toBe(1); // stationary refresh from cache
   });
 
   it('offsets the group instead of regenerating when the vehicle moves a little', () => {
     const road = feature([{ x: 0, z: -50 }, { x: 0, z: 50 }]);
     const { manager } = managerWith([road]);
     manager.refresh(ORIGIN, 500);
-    const attribute = visibleMeshes(manager)[0].geometry.getAttribute('position');
+    const attribute = surfaceMeshes(manager)[0].geometry.getAttribute('position');
 
     const movedEast = converter.toLngLat({ x: 10, z: 0 });
     manager.refresh(movedEast, 500);
-    // Same geometry buffers; group shifted west relative to the vehicle.
-    expect(visibleMeshes(manager)[0].geometry.getAttribute('position')).toBe(attribute);
+    expect(surfaceMeshes(manager)[0].geometry.getAttribute('position')).toBe(attribute);
     expect(manager.getGroup().position.x).toBeCloseTo(-10, 0);
     expect(manager.getOrigin()).toEqual(movedEast);
     const local = manager.toLocal(movedEast);
@@ -250,8 +384,8 @@ describe('RoadManager pooling, caching and dynamic update (3.5, 4.8)', () => {
   });
 
   it('releases roads left behind and reuses their slots for roads ahead', () => {
-    const west = feature([{ x: -20, z: -50 }, { x: -20, z: 50 }], 'street', 'west');
-    const east = feature([{ x: 1020, z: -50 }, { x: 1020, z: 50 }], 'street', 'east');
+    const west = feature([{ x: -20, z: -50 }, { x: -20, z: 50 }]);
+    const east = feature([{ x: 1020, z: -50 }, { x: 1020, z: 50 }]);
     const { manager } = managerWith([west, east]);
     manager.refresh(ORIGIN, 500);
     expect(manager.getActiveSegmentCount()).toBe(1);
@@ -261,10 +395,7 @@ describe('RoadManager pooling, caching and dynamic update (3.5, 4.8)', () => {
     manager.refresh(moved, 500);
     expect(manager.getActiveSegmentCount()).toBe(1);
     expect(manager.getPooledSlotCount()).toBe(pooledAfterFirst);
-    // No recenter until 2 km (avoids full regeneration hitch): geometry
-    // stays in the original frame and the group offset shifts it to
-    // ~20m east of the vehicle in render space.
-    const surface = visibleMeshes(manager).find((mesh) => mesh.visible)!;
+    const surface = surfaceMeshes(manager).find((mesh) => mesh.visible)!;
     const renderCenterX = meshCenterX(surface) + manager.getGroup().position.x;
     expect(renderCenterX).toBeGreaterThan(0);
     expect(renderCenterX).toBeLessThan(100);
@@ -272,82 +403,150 @@ describe('RoadManager pooling, caching and dynamic update (3.5, 4.8)', () => {
 
   it('pool stays bounded under complete churn', () => {
     const first = Array.from({ length: MAX_ROAD_SLOTS }, (_, i) =>
-      feature([{ x: i * 3, z: -20 }, { x: i * 3, z: 20 }], 'minor', `a${i}`),
+      feature([{ x: i * 3, z: -20 }, { x: i * 3, z: 20 }], 'minor'),
     );
     const { manager, state } = managerWith(first);
     manager.refresh(ORIGIN, 500);
     expect(manager.getPooledSlotCount()).toBe(MAX_ROAD_SLOTS);
-    // Every segment replaced by a different one on the next refresh.
     state.features = Array.from({ length: MAX_ROAD_SLOTS }, (_, i) =>
-      feature([{ x: i * 3 + 1, z: -20 }, { x: i * 3 + 1, z: 20 }], 'minor', `b${i}`),
+      feature([{ x: i * 3 + 1, z: -20 }, { x: i * 3 + 1, z: 20 }], 'minor'),
     );
     manager.refresh(ORIGIN, 500);
     expect(manager.getActiveSegmentCount()).toBe(MAX_ROAD_SLOTS);
     expect(manager.getPooledSlotCount()).toBe(MAX_ROAD_SLOTS);
   });
 
-  it('caps active slots at MAX_ROAD_SLOTS, nearest first', () => {
+  it('caps active slots at MAX_ROAD_SLOTS', () => {
     const features = Array.from({ length: MAX_ROAD_SLOTS + 40 }, (_, i) =>
-      feature([{ x: i * 3, z: -20 }, { x: i * 3, z: 20 }], 'minor', i),
+      feature([{ x: i * 3, z: -20 }, { x: i * 3, z: 20 }], 'minor'),
     );
     const { manager } = managerWith(features);
     manager.refresh(ORIGIN, 500);
     expect(manager.getActiveSegmentCount()).toBe(MAX_ROAD_SLOTS);
   });
+
+  it('keeps a major road over minor streets when slots are scarce', () => {
+    const features: unknown[] = [];
+    for (let i = 0; i < MAX_ROAD_SLOTS; i++) {
+      const x = 150 + i; // minor streets 150..299m east
+      features.push(feature([{ x, z: -20 }, { x, z: 20 }], 'minor'));
+    }
+    features.push(feature([{ x: 320, z: -20 }, { x: 320, z: 20 }], 'motorway'));
+    const { manager } = managerWith(features);
+    manager.refresh(ORIGIN, 500);
+    expect(manager.getActiveSegmentCount()).toBe(MAX_ROAD_SLOTS);
+    let maxX = -Infinity;
+    for (const surface of surfaceMeshes(manager)) {
+      const position = surface.geometry.getAttribute('position');
+      for (let i = 0; i < surface.geometry.drawRange.count; i++) {
+        maxX = Math.max(maxX, position.getX(i));
+      }
+    }
+    // Motorway slab reaches x ~327.5; the farthest minor only ~302.5.
+    expect(maxX).toBeGreaterThan(310);
+  });
+
+  it('geometry cache is bounded under churn', () => {
+    const { manager, state } = managerWith([]);
+    for (let round = 0; round < 4; round++) {
+      state.features = Array.from({ length: MAX_ROAD_SLOTS }, (_, i) =>
+        feature(
+          [{ x: i * 3 + round * 0.7, z: -20 }, { x: i * 3 + round * 0.7, z: 20 }],
+          'minor',
+        ),
+      );
+      // Move a little each round so the stationary cache does not mask it.
+      manager.refresh(converter.toLngLat({ x: round * 3, z: 0 }), 500);
+      expect(manager.getCachedGeometryCount()).toBeLessThanOrEqual(240);
+    }
+    expect(manager.getCachedGeometryCount()).toBeGreaterThan(0);
+  });
 });
 
-describe('RoadManager LOD and frustum culling (3.8, 6.1)', () => {
-  it('near roads get markings, far roads do not', () => {
-    const near = feature([{ x: 30, z: -50 }, { x: 30, z: 50 }], 'street', 'near');
-    const far = feature([{ x: 300, z: -50 }, { x: 300, z: 50 }], 'street', 'far');
+describe('RoadManager LOD, culling, z-separation', () => {
+  it('near roads get full markings, far roads only the center stripe', () => {
+    const near = feature([{ x: 30, z: -50 }, { x: 30, z: 50 }]);
+    const far = feature([{ x: 300, z: -50 }, { x: 300, z: 50 }]);
     const { manager } = managerWith([far, near]);
     manager.refresh(ORIGIN, 500);
-    const meshes = visibleMeshes(manager);
-    // Slots are acquired nearest-first: [near surface, near markings,
-    // far surface, far markings].
-    expect(meshes[1].geometry.drawRange.count).toBeGreaterThan(0);
-    expect(meshes[3].geometry.drawRange.count).toBe(0);
-    expect(meshes[2].geometry.drawRange.count).toBeGreaterThan(0);
+    const counts = markingMeshes(manager).map((m) => m.geometry.drawRange.count);
+    expect(Math.max(...counts)).toBeGreaterThan(30);
+    expect(Math.min(...counts.filter((c) => c > 0))).toBeLessThanOrEqual(6);
+  });
+
+  it('same-class crossing roads get distinct Y offsets (no z-fighting)', () => {
+    const eastWest = feature([{ x: -60, z: 0 }, { x: 60, z: 0 }], 'street');
+    const northSouth = feature([{ x: 0, z: -60 }, { x: 0, z: 60 }], 'street');
+    const { manager } = managerWith([eastWest, northSouth]);
+    manager.refresh(ORIGIN, 500);
+    const ys = surfaceMeshes(manager)
+      .filter((m) => m.geometry.drawRange.count > 0)
+      .map((m) => m.position.y);
+    expect(ys).toHaveLength(2);
+    expect(ys[0]).not.toBe(ys[1]);
+    for (const y of ys) {
+      expect(y).toBeGreaterThanOrEqual(0);
+      expect(y).toBeLessThan(0.01); // invisible step, clear of paint height
+    }
+    // Markings ride at the same offset as their slab.
+    const markingYs = markingMeshes(manager)
+      .filter((m) => m.geometry.drawRange.count > 0)
+      .map((m) => m.position.y)
+      .sort();
+    expect(markingYs).toEqual([...ys].sort());
+  });
+
+  it('bridges (level >= 1) render above the road they cross', () => {
+    const ground = feature([{ x: -60, z: 0 }, { x: 60, z: 0 }], 'street');
+    const bridge = feature([{ x: 0, z: -60 }, { x: 0, z: 60 }], 'street', {
+      brunnel: 'bridge',
+      level: 1,
+    });
+    const { manager } = managerWith([ground, bridge]);
+    manager.refresh(ORIGIN, 500);
+    const ys = surfaceMeshes(manager)
+      .filter((m) => m.geometry.drawRange.count > 0)
+      .map((m) => m.position.y);
+    expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThan(0.015);
   });
 
   it('cull() hides segments outside the frustum only', () => {
-    const east = feature([{ x: 100, z: -20 }, { x: 100, z: 20 }], 'street', 'east');
-    const west = feature([{ x: -100, z: -20 }, { x: -100, z: 20 }], 'street', 'west');
+    const east = feature([{ x: 100, z: -20 }, { x: 100, z: 20 }]);
+    const west = feature([{ x: -100, z: -20 }, { x: -100, z: 20 }]);
     const { manager } = managerWith([east, west]);
     manager.refresh(ORIGIN, 500);
-    // Half-space frustum keeping x >= 0 (other planes permissive;
-    // THREE.Plane defaults to x >= 0, so pass all six explicitly).
     const permissive = () => new THREE.Plane(new THREE.Vector3(0, 1, 0), 1000);
     const frustum = new THREE.Frustum(
       new THREE.Plane(new THREE.Vector3(1, 0, 0), 0),
       permissive(), permissive(), permissive(), permissive(), permissive(),
     );
     manager.cull(frustum);
-    for (const mesh of visibleMeshes(manager)) {
+    for (const mesh of meshes(manager)) {
       if (mesh.geometry.drawRange.count === 0) continue;
       if (meshCenterX(mesh) > 0) expect(mesh.visible).toBe(true);
       else expect(mesh.visible).toBe(false);
     }
-    // A frustum keeping everything restores visibility.
     const open = new THREE.Frustum(
       permissive(), permissive(), permissive(), permissive(), permissive(), permissive(),
     );
     manager.cull(open);
     expect(
-      visibleMeshes(manager)
+      meshes(manager)
         .filter((mesh) => mesh.geometry.drawRange.count > 0)
         .every((mesh) => mesh.visible),
     ).toBe(true);
   });
 
-  it('dispose releases pooled meshes and materials', () => {
+  it('dispose releases pooled meshes, materials and cache', () => {
     const road = feature([{ x: 0, z: -50 }, { x: 0, z: 50 }]);
     const { manager } = managerWith([road]);
     manager.refresh(ORIGIN, 500);
     expect(manager.getGroup().children.length).toBeGreaterThan(0);
+    expect(manager.getCachedGeometryCount()).toBeGreaterThan(0);
     manager.dispose();
     expect(manager.getGroup().children).toHaveLength(0);
     expect(manager.getActiveSegmentCount()).toBe(0);
     expect(manager.getPooledSlotCount()).toBe(0);
+    expect(manager.getCachedGeometryCount()).toBe(0);
   });
 });

@@ -2,11 +2,20 @@
  * VehicleDimensions - Single source of truth for the player car's real-world
  * size, shared by the 3D model (VehicleModel) and the drive model
  * (DriveModel) so the visual wheelbase/track can never drift from the
- * physics wheelbase again. All values are meters.
+ * physics wheelbase. All values are meters.
  *
  * The car is a GT-style racing coupe: 4.55 m long, 2.00 m wide (outer wheel
  * faces), 1.41 m tall. That fits a standard 3.0-3.5 m lane with margin on
  * both sides while reading as a real car next to 6-7 m two-lane roads.
+ *
+ * Local-space conventions used by every consumer:
+ *   - forward is -Z (nose at z = -length / 2, tail at z = +length / 2),
+ *   - +X is the car's right,
+ *   - y = 0 is the ground / wheel contact patch, roof at y = height.
+ *
+ * Invariants (asserted in the vehicle tests):
+ *   rearAxleZ - frontAxleZ === wheelbase
+ *   track + wheelWidth + 0.02 (spoke protrusion) === width
  */
 export const VEHICLE_DIMENSIONS = {
   /** Bumper to bumper (front splitter tip to rear light face). */

@@ -1,18 +1,34 @@
 /**
- * RouteNavigation - Tracks progress along the navigation route and works out
- * the next maneuver, the remaining distance and an estimated arrival time.
+ * RouteNavigation — route following: progress, maneuvers, ETA, wrong-way.
  *
- * Progress is the projection of the vehicle onto the nearest route *segment*
- * inside a forward look-ahead window (not merely the nearest vertex), so the
- * remaining distance decreases smoothly even on long, sparsely-sampled
- * straight segments. Maneuver vertices are detected once when the route is
- * set, using bearings sampled over a short baseline either side of each
- * vertex; per-frame updates then only look up the next precomputed maneuver.
+ * How it works:
+ *  - setRoute() precomputes, once per route: every vertex in a local
+ *    tangent plane (meters east/north of the first vertex), cumulative
+ *    distance along the route, and the maneuver list (turn vertices).
+ *  - update() projects the vehicle onto the nearest route *segment* —
+ *    not the nearest vertex — so remaining distance decreases smoothly
+ *    even on long, sparsely sampled straights. The search normally covers
+ *    a window around current progress (one segment back, 40 forward) so
+ *    a parallel or looping part of the route cannot steal progress; a
+ *    small score penalty on implausible forward jumps reinforces that.
+ *  - If the window's best projection is far away (>50 m) the vehicle has
+ *    likely teleported, respawned, or started mid-route, so a global
+ *    re-acquisition search runs and wins only if it is decisively
+ *    closer. Ordinary off-route driving (the caller re-plans after a
+ *    sustained >40 m) does not trigger a snap to a distant segment.
+ *  - Maneuvers are turn vertices measured with bearings sampled over an
+ *    18 m baseline either side, so a turn spread over several short
+ *    segments (rounded corner, ramp) reads as one turn and map noise is
+ *    averaged out. Same-direction turns within 25 m merge into one.
+ *
+ * This module only *reports* state. Re-routing policy (when to fetch a
+ * new route) lives in the caller, driven by distanceToRoute / wrongWay.
  */
 
 import {
-  bearingTo,
-  metersBetween,
+  clampLatitude,
+  longitudeDelta,
+  normalizeLongitude,
   wrapAngle,
   METERS_PER_DEGREE_LAT,
   type GeoPoint,
@@ -50,28 +66,54 @@ export interface NavigationState {
 
 /** Minimum turn angle (degrees) that counts as a maneuver. */
 const MANEUVER_ANGLE_DEG = 28;
-/** Turn angle (degrees) above which a maneuver is reported as a U-turn. */
+/** Turn angle (degrees) above which a maneuver is a U-turn. */
 const UTURN_ANGLE_DEG = 150;
-/**
- * Bearings either side of a vertex are sampled over this baseline (meters)
- * so a turn spread over several short segments (rounded corner, ramp) is
- * measured as one turn, and small map noise is averaged out.
- */
+/** Baseline (meters) either side of a vertex for measuring its turn. */
 const MANEUVER_BASELINE = 18;
+/** A turn needs at least this much route on each side to be measured. */
+const MANEUVER_MIN_BASELINE = 6;
 /** Same-direction maneuvers closer than this are one physical turn. */
 const MANEUVER_DEDUPE_DISTANCE = 25;
 /** Beyond this distance the banner says "continue straight" instead. */
 const STRAIGHT_BEYOND = 350;
-/** Route segment look-ahead window used to advance progress. */
+/** Segments searched ahead of current progress each update. */
 const PROGRESS_WINDOW = 40;
-/** Speed floor (m/s, ~29 km/h urban pace) used for the ETA when stopped. */
+/** Window projection farther than this triggers global re-acquisition. */
+const REACQUIRE_BEYOND = 50;
+/** Global projection must beat the window's by this much to take over. */
+const REACQUIRE_MARGIN = 25;
+/** Heading must oppose the route by more than this to be wrong-way. */
+const WRONG_WAY_ANGLE = (2 * Math.PI) / 3; // 120 degrees
+/** No wrong-way call this close to the destination (arrival maneuvering). */
+const WRONG_WAY_MIN_REMAINING = 20;
+/** No wrong-way call when this far off the route (off-route is the story). */
+const WRONG_WAY_MAX_OFF_ROUTE = 60;
+/** Route direction for wrong-way is sampled this far ahead (meters). */
+const WRONG_WAY_LOOKAHEAD = 15;
+/** Speed floor (m/s, ~29 km/h urban pace) for the ETA when stopped. */
 const ETA_MIN_SPEED = 8;
+/** Remaining distance under which ETA snaps to zero (arrived). */
+const ARRIVAL_DISTANCE = 5;
+
+interface PlanePoint {
+  east: number;
+  north: number;
+}
 
 interface ManeuverVertex {
   direction: Exclude<ManeuverDirection, 'straight' | 'arrive'>;
   /** Cumulative route distance (meters) of the maneuver point. */
   atDistance: number;
   turnDeg: number;
+}
+
+interface Projection {
+  segmentIndex: number;
+  /** Interpolation factor along the segment, 0..1. */
+  t: number;
+  travelled: number;
+  distance: number;
+  point: PlanePoint;
 }
 
 const NO_ROUTE: NavigationState = {
@@ -88,11 +130,19 @@ const NO_ROUTE: NavigationState = {
 };
 
 export class RouteNavigation {
+  /** Route vertices, 1:1 with the caller's array (see progressIndex). */
   private coords: GeoPoint[] = [];
+  /** Same vertices in the local tangent plane (meters). */
+  private plane: PlanePoint[] = [];
+  /** Cumulative route distance at each vertex. */
   private cumulative: number[] = [];
   private maneuvers: ManeuverVertex[] = [];
+  /** Tangent-plane origin and longitude scale for projecting the vehicle. */
+  private origin: GeoPoint = { lng: 0, lat: 0 };
+  private eastScale = METERS_PER_DEGREE_LAT;
+
   private progressIndex = 0;
-  /** Cumulative route distance of the vehicle at the last update. */
+  /** Cumulative route distance at the last update; null before the first. */
   private travelled: number | null = null;
   private etaSeconds = 0;
   private etaInitialized = false;
@@ -101,12 +151,22 @@ export class RouteNavigation {
     // Keep coords 1:1 with the caller's array: progressIndex is used to
     // slice that array, so invalid/duplicate points are kept and simply
     // contribute zero-length segments instead of being filtered out.
-    this.coords = coordinates.map(([lng, lat]) => ({ lng, lat }));
+    this.coords = coordinates.map((c) => ({ lng: c?.[0] ?? NaN, lat: c?.[1] ?? NaN }));
+
+    const firstFinite = this.coords.find((p) => Number.isFinite(p.lng) && Number.isFinite(p.lat));
+    this.origin = firstFinite ? { ...firstFinite } : { lng: 0, lat: 0 };
+    this.eastScale =
+      METERS_PER_DEGREE_LAT * Math.cos((clampLatitude(this.origin.lat) * Math.PI) / 180);
+    this.plane = this.coords.map((p) => this.toPlane(p));
+
     this.cumulative = [0];
-    for (let i = 1; i < this.coords.length; i++) {
-      const segment = metersBetween(this.coords[i - 1], this.coords[i]);
-      this.cumulative.push(this.cumulative[i - 1] + (Number.isFinite(segment) ? segment : 0));
+    for (let i = 1; i < this.plane.length; i++) {
+      const dx = this.plane[i].east - this.plane[i - 1].east;
+      const dy = this.plane[i].north - this.plane[i - 1].north;
+      const length = Math.hypot(dx, dy);
+      this.cumulative.push(this.cumulative[i - 1] + (Number.isFinite(length) ? length : 0));
     }
+
     this.maneuvers = this.detectManeuvers();
     this.progressIndex = 0;
     this.travelled = null;
@@ -116,6 +176,7 @@ export class RouteNavigation {
 
   clear(): void {
     this.coords = [];
+    this.plane = [];
     this.cumulative = [];
     this.maneuvers = [];
     this.progressIndex = 0;
@@ -132,146 +193,169 @@ export class RouteNavigation {
     return this.cumulative.length ? this.cumulative[this.cumulative.length - 1] : 0;
   }
 
+  /**
+   * Advance navigation state for one frame.
+   * `speed` is signed m/s (negative = reversing), `dt` seconds since the
+   * last update, `heading` compass radians (0 = north) if known.
+   */
   update(position: GeoPoint, speed: number, dt: number, heading?: number): NavigationState {
     const total = this.getTotalDistance();
-    if (this.coords.length < 2 || total <= 0 || !Number.isFinite(position.lat) || !Number.isFinite(position.lng)) {
+    if (
+      this.coords.length < 2 ||
+      total <= 0 ||
+      !Number.isFinite(position.lng) ||
+      !Number.isFinite(position.lat)
+    ) {
       return { ...NO_ROUTE };
     }
 
-    const projection = this.projectOntoRoute(position);
+    const projection = this.projectOntoRoute(this.toPlane(position));
     this.progressIndex = projection.segmentIndex;
     this.travelled = projection.travelled;
     const remainingDistance = Math.max(0, total - projection.travelled);
 
-    // ETA: pace is the current speed with an urban floor so a stopped car
-    // still gets a finite estimate; the value is smoothed frame-rate
-    // independently and snaps to zero on arrival.
-    // Reverse speed never counts as progress toward the destination.
-    const safeSpeed = Number.isFinite(speed) ? Math.max(0, speed) : 0;
-    const safeDt = Number.isFinite(dt) ? Math.min(1, Math.max(0, dt)) : 0;
-    const targetEta = remainingDistance / Math.max(safeSpeed, ETA_MIN_SPEED);
-    if (!this.etaInitialized || remainingDistance < 5) {
-      this.etaSeconds = remainingDistance < 5 ? 0 : targetEta;
-      this.etaInitialized = true;
-    } else {
-      this.etaSeconds += (targetEta - this.etaSeconds) * (1 - Math.exp(-safeDt * 2));
-    }
+    const etaSeconds = this.updateEta(remainingDistance, speed, dt);
+    const wrongWay = this.isWrongWay(projection, remainingDistance, speed, heading);
 
-    const segA = this.coords[projection.segmentIndex];
-    const segB = this.coords[Math.min(this.coords.length - 1, projection.segmentIndex + 1)];
-    const routeBearing = segA && segB ? bearingTo(segA, segB) : 0;
-    const wrongWay =
-      heading !== undefined &&
-      Number.isFinite(heading) &&
-      Math.abs(wrapAngle(heading - routeBearing)) > (2 * Math.PI) / 3 &&
-      remainingDistance > 20;
     return {
       hasRoute: true,
       progressIndex: this.progressIndex,
       remainingDistance,
       totalDistance: total,
       distanceToRoute: projection.distance,
-      etaSeconds: this.etaSeconds,
+      etaSeconds,
       maneuver: wrongWay
         ? { direction: 'uturn', distance: 0 }
         : this.nextManeuver(projection.travelled, remainingDistance),
       wrongWay,
-      projectionPoint: projection.point,
+      projectionPoint: this.projectionGeoPoint(projection),
       travelledDistance: projection.travelled,
     };
   }
 
-  /**
-   * Project the vehicle onto the closest route segment in a window around
-   * the current progress. The window (one segment back, PROGRESS_WINDOW
-   * forward) plus a small penalty for implausible forward jumps stops a
-   * nearby parallel/looping part of the route from stealing progress, while
-   * still allowing reversing back across a vertex.
-   */
-  private projectOntoRoute(position: GeoPoint): {
-    segmentIndex: number;
-    travelled: number;
-    distance: number;
-    point: GeoPoint;
-  } {
-    const total = this.getTotalDistance();
-    const latScale = METERS_PER_DEGREE_LAT * Math.cos((position.lat * Math.PI) / 180);
-    const east = (p: GeoPoint) => (p.lng - position.lng) * latScale;
-    const north = (p: GeoPoint) => (p.lat - position.lat) * METERS_PER_DEGREE_LAT;
+  // -- projection -------------------------------------------------------
 
-    const firstSegment = Math.max(0, this.progressIndex - 1);
-    const lastSegment = Math.min(this.coords.length - 2, this.progressIndex + PROGRESS_WINDOW);
-    let bestSegment = firstSegment;
-    let bestT = 0;
-    let bestTravelled = this.cumulative[firstSegment] ?? 0;
-    let bestDistance = Infinity;
+  private toPlane(point: GeoPoint): PlanePoint {
+    return {
+      east: longitudeDelta(this.origin.lng, point.lng) * this.eastScale,
+      north: (point.lat - this.origin.lat) * METERS_PER_DEGREE_LAT,
+    };
+  }
+
+  private projectOntoRoute(vehicle: PlanePoint): Projection {
+    const lastSegment = this.coords.length - 2;
+    const windowBest = this.searchSegments(
+      vehicle,
+      Math.max(0, this.progressIndex - 1),
+      Math.min(lastSegment, this.progressIndex + PROGRESS_WINDOW),
+      true,
+    );
+
+    let best = windowBest;
+    if (!best || best.distance > REACQUIRE_BEYOND) {
+      // Teleport / respawn / mid-route start: look everywhere, but only
+      // take over when decisively closer so ordinary off-route driving
+      // near a parallel stretch does not snap progress across the map.
+      const globalBest = this.searchSegments(vehicle, 0, lastSegment, false);
+      if (globalBest && (!best || globalBest.distance < best.distance - REACQUIRE_MARGIN)) {
+        best = globalBest;
+      }
+    }
+
+    // total > 0 guarantees at least one finite segment exists.
+    return best ?? { segmentIndex: 0, t: 0, travelled: 0, distance: 0, point: this.plane[0] };
+  }
+
+  /**
+   * Closest segment projection in [first, last]. With `penalizeJumps`,
+   * implausible forward leaps from the last travelled distance score
+   * worse than their raw distance, so a nearby later stretch of route
+   * does not steal progress from the stretch actually being driven.
+   */
+  private searchSegments(
+    vehicle: PlanePoint,
+    first: number,
+    last: number,
+    penalizeJumps: boolean,
+  ): Projection | null {
+    let best: Projection | null = null;
     let bestScore = Infinity;
 
-    for (let i = firstSegment; i <= lastSegment; i++) {
-      const ax = east(this.coords[i]);
-      const ay = north(this.coords[i]);
-      const dx = east(this.coords[i + 1]) - ax;
-      const dy = north(this.coords[i + 1]) - ay;
+    for (let i = first; i <= last; i++) {
+      const a = this.plane[i];
+      const b = this.plane[i + 1];
+      const dx = b.east - a.east;
+      const dy = b.north - a.north;
+      if (!Number.isFinite(dx) || !Number.isFinite(dy)) continue;
+
       const lengthSq = dx * dx + dy * dy;
-      if (!Number.isFinite(lengthSq)) continue;
-      const t = lengthSq > 0 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / lengthSq)) : 0;
-      const distance = Math.hypot(ax + t * dx, ay + t * dy);
+      const t =
+        lengthSq > 0
+          ? Math.min(1, Math.max(0, ((vehicle.east - a.east) * dx + (vehicle.north - a.north) * dy) / lengthSq))
+          : 0;
+      const point = { east: a.east + t * dx, north: a.north + t * dy };
+      const distance = Math.hypot(vehicle.east - point.east, vehicle.north - point.north);
       const travelled = this.cumulative[i] + t * (this.cumulative[i + 1] - this.cumulative[i]);
 
       let score = distance;
-      if (this.travelled !== null) {
+      if (penalizeJumps && this.travelled !== null) {
         const jump = travelled - this.travelled;
         if (jump > 40) score += Math.min(25, (jump - 40) * 0.1);
       }
       if (score < bestScore) {
         bestScore = score;
-        bestSegment = i;
-        bestT = t;
-        bestTravelled = travelled;
-        bestDistance = distance;
+        best = { segmentIndex: i, t, travelled, distance, point };
       }
     }
 
-    const a = this.coords[bestSegment] ?? position;
-    const b = this.coords[Math.min(this.coords.length - 1, bestSegment + 1)] ?? a;
+    if (best) {
+      best.travelled = Math.min(this.getTotalDistance(), Math.max(0, best.travelled));
+    }
+    return best;
+  }
+
+  /** Geographic projection point, interpolated the short way across the antimeridian. */
+  private projectionGeoPoint(projection: Projection): GeoPoint {
+    const a = this.coords[projection.segmentIndex];
+    const b = this.coords[Math.min(this.coords.length - 1, projection.segmentIndex + 1)];
     return {
-      segmentIndex: bestSegment,
-      travelled: Math.max(0, Math.min(total, bestTravelled)),
-      distance: Number.isFinite(bestDistance) ? bestDistance : 0,
-      point: {
-        lng: a.lng + (b.lng - a.lng) * bestT,
-        lat: a.lat + (b.lat - a.lat) * bestT,
-      },
+      lng: normalizeLongitude(a.lng + longitudeDelta(a.lng, b.lng) * projection.t),
+      lat: a.lat + (b.lat - a.lat) * projection.t,
     };
   }
+
+  // -- maneuvers --------------------------------------------------------
 
   private nextManeuver(travelled: number, remainingDistance: number): Maneuver {
     for (const maneuver of this.maneuvers) {
       // Keep showing a maneuver until the vehicle is just past it.
       if (maneuver.atDistance <= travelled - 2) continue;
       const distance = Math.max(0, maneuver.atDistance - travelled);
-      if (distance > STRAIGHT_BEYOND) return { direction: 'straight', distance };
-      return { direction: maneuver.direction, distance };
+      return distance > STRAIGHT_BEYOND
+        ? { direction: 'straight', distance }
+        : { direction: maneuver.direction, distance };
     }
-    if (remainingDistance > STRAIGHT_BEYOND) {
-      return { direction: 'straight', distance: remainingDistance };
-    }
-    return { direction: 'arrive', distance: remainingDistance };
+    return remainingDistance > STRAIGHT_BEYOND
+      ? { direction: 'straight', distance: remainingDistance }
+      : { direction: 'arrive', distance: remainingDistance };
   }
 
-  /** Detect turn vertices once per route (see MANEUVER_BASELINE). */
+  /** Detect turn vertices once per route (see header for the baseline idea). */
   private detectManeuvers(): ManeuverVertex[] {
     const total = this.getTotalDistance();
     const found: ManeuverVertex[] = [];
+
     for (let k = 1; k < this.coords.length - 1; k++) {
       const at = this.cumulative[k];
       const back = Math.min(MANEUVER_BASELINE, at);
       const forward = Math.min(MANEUVER_BASELINE, total - at);
-      if (back < 6 || forward < 6) continue;
+      if (back < MANEUVER_MIN_BASELINE || forward < MANEUVER_MIN_BASELINE) continue;
+
+      const vertex = this.plane[k];
       const before = this.pointAtDistance(at - back);
       const after = this.pointAtDistance(at + forward);
-      const vertex = this.coords[k];
-      const turn = wrapAngle(bearingTo(vertex, after) - bearingTo(before, vertex));
+      const turn = wrapAngle(bearing(after.east - vertex.east, after.north - vertex.north) -
+        bearing(vertex.east - before.east, vertex.north - before.north));
       const turnDeg = (Math.abs(turn) * 180) / Math.PI;
       if (!Number.isFinite(turnDeg) || turnDeg < MANEUVER_ANGLE_DEG) continue;
 
@@ -295,10 +379,9 @@ export class RouteNavigation {
     return found;
   }
 
-  /** Interpolated route point at a cumulative distance (binary search). */
-  private pointAtDistance(distance: number): GeoPoint {
-    const total = this.getTotalDistance();
-    const target = Math.max(0, Math.min(total, distance));
+  /** Interpolated plane point at a cumulative route distance (binary search). */
+  private pointAtDistance(distance: number): PlanePoint {
+    const target = Math.min(this.getTotalDistance(), Math.max(0, distance));
     let low = 0;
     let high = this.cumulative.length - 1;
     while (low < high) {
@@ -306,11 +389,67 @@ export class RouteNavigation {
       if (this.cumulative[mid] < target) low = mid + 1;
       else high = mid;
     }
-    if (low === 0) return this.coords[0];
+    if (low === 0) return this.plane[0];
     const segmentLength = this.cumulative[low] - this.cumulative[low - 1];
     const t = segmentLength > 0 ? (target - this.cumulative[low - 1]) / segmentLength : 0;
-    const a = this.coords[low - 1];
-    const b = this.coords[low];
-    return { lng: a.lng + (b.lng - a.lng) * t, lat: a.lat + (b.lat - a.lat) * t };
+    const a = this.plane[low - 1];
+    const b = this.plane[low];
+    return { east: a.east + (b.east - a.east) * t, north: a.north + (b.north - a.north) * t };
   }
+
+  // -- wrong-way & ETA ----------------------------------------------------
+
+  private isWrongWay(
+    projection: Projection,
+    remainingDistance: number,
+    speed: number,
+    heading?: number,
+  ): boolean {
+    if (heading === undefined || !Number.isFinite(heading)) return false;
+    if (remainingDistance <= WRONG_WAY_MIN_REMAINING) return false;
+    if (projection.distance > WRONG_WAY_MAX_OFF_ROUTE) return false;
+    // Reversing along the route faces against it by definition; that is
+    // reversing, not wrong-way driving.
+    if (Number.isFinite(speed) && speed < -0.2) return false;
+
+    // Route direction sampled ahead of the projection, so a tiny or
+    // degenerate current segment cannot invent a bearing.
+    const ahead = this.pointAtDistance(projection.travelled + WRONG_WAY_LOOKAHEAD);
+    let dx = ahead.east - projection.point.east;
+    let dy = ahead.north - projection.point.north;
+    if (Math.hypot(dx, dy) < 1) {
+      const a = this.plane[projection.segmentIndex];
+      const b = this.plane[Math.min(this.plane.length - 1, projection.segmentIndex + 1)];
+      dx = b.east - a.east;
+      dy = b.north - a.north;
+      if (Math.hypot(dx, dy) < 1e-9) return false;
+    }
+    return Math.abs(wrapAngle(heading - bearing(dx, dy))) > WRONG_WAY_ANGLE;
+  }
+
+  private updateEta(remainingDistance: number, speed: number, dt: number): number {
+    if (remainingDistance < ARRIVAL_DISTANCE) {
+      this.etaSeconds = 0;
+      this.etaInitialized = true;
+      return this.etaSeconds;
+    }
+    // Pace is current speed with an urban floor so a stopped car still
+    // gets a finite estimate; reversing never counts as progress.
+    const pace = Math.max(Number.isFinite(speed) ? speed : 0, ETA_MIN_SPEED);
+    const target = remainingDistance / pace;
+    if (!this.etaInitialized) {
+      this.etaSeconds = target;
+      this.etaInitialized = true;
+    } else {
+      // Frame-rate-independent exponential smoothing.
+      const safeDt = Number.isFinite(dt) ? Math.min(1, Math.max(0, dt)) : 0;
+      this.etaSeconds += (target - this.etaSeconds) * (1 - Math.exp(-safeDt * 2));
+    }
+    return this.etaSeconds;
+  }
+}
+
+/** Compass bearing of an east/north vector (0 = north, +PI/2 = east). */
+function bearing(east: number, north: number): number {
+  return Math.atan2(east, north);
 }

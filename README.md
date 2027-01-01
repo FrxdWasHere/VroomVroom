@@ -26,6 +26,16 @@ Then open the URL printed by Vite, normally `http://localhost:5173`.
 On Windows you can also double-click `launch-game.bat`, which installs
 dependencies if needed and starts the dev server.
 
+## Architecture (ground-up rewrite)
+
+Framework and base APIs kept (Vite + TypeScript + MapLibre GL + Three.js,
+same module paths/exports and DOM ids); internals rewritten from scratch.
+`src/main.ts` is a 5-line bootstrap; `src/app/` holds the Game orchestrator,
+unified keyboard/touch/gamepad input, lane snapping and OSRM routing.
+Simulation runs at a fixed 120 Hz timestep with a deterministic drive model.
+Locked low chase POV (11 m behind, 3.6 m high): cursor, wheel, pinch and
+A/D can never move the camera. HUD renders in both 2D and 3D modes.
+
 ## Controls
 
 | Input | Action |
@@ -36,6 +46,8 @@ dependencies if needed and starts the dev server.
 | **Scroll wheel** | Map zoom in 2D map view only — in 3D drive view the chase POV is locked and the cursor/wheel cannot move it |
 | **V** or the **2D MAP / 3D DRIVE** button | Toggle between chase camera and overhead 2D map |
 | **R** (or **Drive again** after arriving) | Restart the run |
+| **Touch buttons** (coarse pointers) | Steer / brake / gas on screen |
+| **Gamepad** | Left stick steers, RT/LT throttle/brake |
 
 In the overhead 2D map you also get the map's own controls: drag to pan,
 scroll, pinch, double-click, or the **+ / −** buttons to zoom. Panning
